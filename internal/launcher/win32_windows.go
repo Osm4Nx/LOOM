@@ -47,6 +47,8 @@ var (
 	procOpenProcess               = kernel32.NewProc("OpenProcess")
 	procTerminateProcess          = kernel32.NewProc("TerminateProcess")
 	procQueryFullProcessImageName = kernel32.NewProc("QueryFullProcessImageNameW")
+	procGetLongPathNameW          = kernel32.NewProc("GetLongPathNameW")
+	procGetShortPathNameW         = kernel32.NewProc("GetShortPathNameW")
 
 	procEnumWindows              = user32.NewProc("EnumWindows")
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
@@ -107,14 +109,22 @@ func (l *InstanceLock) Release() error {
 
 // RunningProcess describes a running process without touching another process's memory.
 type RunningProcess struct {
-	PID       uint32
-	ImagePath string
+	PID         uint32
+	ParentPID   uint32
+	ImagePath   string
+	PathUnknown bool
 }
 
 // ProcessSnapshot captures active Discord.exe and Discord-scoped Update.exe processes.
 type ProcessSnapshot struct {
 	Discord  []RunningProcess
 	Updaters []RunningProcess
+}
+
+type processEntryInfo struct {
+	PID       uint32
+	ParentPID uint32
+	ExeName   string
 }
 
 // InspectDiscordProcesses enumerates running Discord.exe and Discord-scoped Update.exe
@@ -136,38 +146,108 @@ func InspectDiscordProcesses(discordDir string) (ProcessSnapshot, error) {
 		return ProcessSnapshot{}, fmt.Errorf("process32first: %w", err)
 	}
 
-	var out ProcessSnapshot
-	cleanDir := filepath.Clean(discordDir)
-
+	var entries []processEntryInfo
 	for {
 		exeName := syscall.UTF16ToString(entry.ExeFile[:])
-		switch {
-		case strings.EqualFold(exeName, "Discord.exe"):
-			imgPath := queryProcessImagePath(entry.ProcessID)
-			out.Discord = append(out.Discord, RunningProcess{
+		if strings.EqualFold(exeName, "Discord.exe") || strings.EqualFold(exeName, "Update.exe") {
+			entries = append(entries, processEntryInfo{
 				PID:       entry.ProcessID,
-				ImagePath: imgPath,
+				ParentPID: entry.ParentProcessID,
+				ExeName:   exeName,
 			})
-		case strings.EqualFold(exeName, "Update.exe"):
-			imgPath := queryProcessImagePath(entry.ProcessID)
-			if imgPath != "" && isPathInDir(imgPath, cleanDir) {
-				out.Updaters = append(out.Updaters, RunningProcess{
-					PID:       entry.ProcessID,
-					ImagePath: imgPath,
-				})
-			}
 		}
-
 		if err := syscall.Process32Next(snap, &entry); err != nil {
 			break
 		}
 	}
 
-	return out, nil
+	return inspectProcessesFromEntries(discordDir, entries, queryProcessImagePath), nil
 }
 
-// SameBinaryPath compares two Windows executable paths using os.SameFile (safe for Unicode/CİHAN)
-// with a case-insensitive cleaned-path fallback when a directory has been removed.
+// inspectProcessesFromEntries classifies snapshot entries so tests can deterministically
+// simulate OpenProcess/QueryFullProcessImageNameW failures and Unicode/8.3 paths.
+func inspectProcessesFromEntries(
+	discordDir string,
+	entries []processEntryInfo,
+	queryPath func(uint32) string,
+) ProcessSnapshot {
+	var out ProcessSnapshot
+	cleanDir := filepath.Clean(strings.TrimSpace(discordDir))
+	discordPIDs := make(map[uint32]struct{}, len(entries))
+
+	for _, e := range entries {
+		if strings.EqualFold(e.ExeName, "Discord.exe") {
+			discordPIDs[e.PID] = struct{}{}
+			imgPath := ""
+			if queryPath != nil {
+				imgPath = queryPath(e.PID)
+			}
+			out.Discord = append(out.Discord, RunningProcess{
+				PID:         e.PID,
+				ParentPID:   e.ParentPID,
+				ImagePath:   imgPath,
+				PathUnknown: imgPath == "",
+			})
+		}
+	}
+
+	for _, e := range entries {
+		if !strings.EqualFold(e.ExeName, "Update.exe") {
+			continue
+		}
+		imgPath := ""
+		if queryPath != nil {
+			imgPath = queryPath(e.PID)
+		}
+		switch {
+		case imgPath != "" && isPathInDir(imgPath, cleanDir):
+			out.Updaters = append(out.Updaters, RunningProcess{
+				PID:       e.PID,
+				ParentPID: e.ParentPID,
+				ImagePath: imgPath,
+			})
+		case imgPath == "":
+			if _, fromDiscord := discordPIDs[e.ParentPID]; fromDiscord {
+				out.Updaters = append(out.Updaters, RunningProcess{
+					PID:         e.PID,
+					ParentPID:   e.ParentPID,
+					PathUnknown: true,
+				})
+			}
+		}
+	}
+
+	return out
+}
+
+// canonicalizePath expands Windows 8.3 short paths (e.g. ANL~1) and symlinks while
+// safely preserving Turkish Unicode characters (ı, İ, Ş, Ğ, Ü, Ö, Ç).
+func canonicalizePath(p string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	if ptr, err := syscall.UTF16PtrFromString(cleaned); err == nil {
+		buf := make([]uint16, 1024)
+		r1, _, _ := procGetLongPathNameW.Call(
+			uintptr(unsafe.Pointer(ptr)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+		)
+		if r1 > 0 && int(r1) < len(buf) {
+			if expanded := syscall.UTF16ToString(buf[:r1]); expanded != "" {
+				cleaned = filepath.Clean(expanded)
+			}
+		}
+	}
+	if eval, err := filepath.EvalSymlinks(cleaned); err == nil && eval != "" {
+		cleaned = filepath.Clean(eval)
+	}
+	return cleaned
+}
+
+// SameBinaryPath compares two Windows executable paths using os.SameFile (safe for Unicode/CİHAN/Anıl)
+// and canonicalized long-path comparison when a file or directory has been removed.
 func SameBinaryPath(a, b string) bool {
 	ca := filepath.Clean(strings.TrimSpace(a))
 	cb := filepath.Clean(strings.TrimSpace(b))
@@ -179,7 +259,9 @@ func SameBinaryPath(a, b string) bool {
 			return os.SameFile(ia, ib)
 		}
 	}
-	return strings.EqualFold(ca, cb)
+	la := canonicalizePath(ca)
+	lb := canonicalizePath(cb)
+	return strings.EqualFold(la, lb)
 }
 
 func isAppDiscordPath(p string) bool {
@@ -196,63 +278,52 @@ func isAppDiscordPath(p string) bool {
 // FindDiscordProcesses enumerates running Discord.exe and Discord-scoped Update.exe PIDs
 // using unprivileged CreateToolhelp32Snapshot.
 func FindDiscordProcesses(discordDir string) (discordPIDs []uint32, updaterPIDs []uint32, err error) {
-	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	snap, err := InspectDiscordProcesses(discordDir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("launcher: CreateToolhelp32Snapshot: %w", err)
+		return nil, nil, err
 	}
-	defer syscall.CloseHandle(snap)
-
-	var entry syscall.ProcessEntry32
-	entry.Size = uint32(unsafe.Sizeof(entry))
-
-	if err := syscall.Process32First(snap, &entry); err != nil {
-		return nil, nil, fmt.Errorf("launcher: Process32First: %w", err)
+	discordPIDs = make([]uint32, 0, len(snap.Discord))
+	for _, p := range snap.Discord {
+		discordPIDs = append(discordPIDs, p.PID)
 	}
-
-	cleanDir := filepath.Clean(discordDir)
-
-	for {
-		exeName := syscall.UTF16ToString(entry.ExeFile[:])
-		switch {
-		case strings.EqualFold(exeName, "Discord.exe"):
-			discordPIDs = append(discordPIDs, entry.ProcessID)
-		case strings.EqualFold(exeName, "Update.exe"):
-			if isDiscordUpdaterProcess(entry.ProcessID, cleanDir) {
-				updaterPIDs = append(updaterPIDs, entry.ProcessID)
-			}
-		}
-
-		if err := syscall.Process32Next(snap, &entry); err != nil {
-			break
-		}
+	updaterPIDs = make([]uint32, 0, len(snap.Updaters))
+	for _, p := range snap.Updaters {
+		updaterPIDs = append(updaterPIDs, p.PID)
 	}
-
 	return discordPIDs, updaterPIDs, nil
 }
 
-func isDiscordUpdaterProcess(pid uint32, discordDir string) bool {
-	imgPath := queryProcessImagePath(pid)
-	if imgPath == "" {
+// isPathInDir checks whether filePath resides inside dir (direct or nested subdirectory),
+// handling Turkish Unicode characters (Anıl, CİHAN) and Windows 8.3 short paths (ANL~1)
+// via os.SameFile and GetLongPathNameW canonicalization.
+func isPathInDir(filePath, dir string) bool {
+	cleanFile := filepath.Clean(strings.TrimSpace(filePath))
+	if cleanFile == "" || cleanFile == "." {
 		return false
 	}
-	return isPathInDir(imgPath, discordDir)
-}
-
-// isPathInDir checks whether filePath resides inside dir, handling Turkish Unicode characters
-// (e.g. CİHAN) accurately via os.SameFile and case-insensitive fallbacks.
-func isPathInDir(filePath, dir string) bool {
-	cleanFile := filepath.Clean(filePath)
 	parent := filepath.Dir(cleanFile)
-	if dir != "" {
-		cleanDir := filepath.Clean(dir)
-		if strings.EqualFold(parent, cleanDir) {
-			return true
-		}
-		if fiParent, err1 := os.Stat(parent); err1 == nil {
-			if fiDir, err2 := os.Stat(cleanDir); err2 == nil && os.SameFile(fiParent, fiDir) {
+	if dir != "" && dir != "." {
+		cleanDir := filepath.Clean(strings.TrimSpace(dir))
+		fiDir, errDir := os.Stat(cleanDir)
+		canonDir := canonicalizePath(cleanDir)
+
+		cur := parent
+		for {
+			if errDir == nil {
+				if fiCur, errCur := os.Stat(cur); errCur == nil && os.SameFile(fiCur, fiDir) {
+					return true
+				}
+			}
+			if canonCur := canonicalizePath(cur); canonCur != "" && strings.EqualFold(canonCur, canonDir) {
 				return true
 			}
+			next := filepath.Dir(cur)
+			if next == cur {
+				break
+			}
+			cur = next
 		}
+		return false
 	}
 	return strings.EqualFold(filepath.Base(parent), "Discord") &&
 		strings.EqualFold(filepath.Base(cleanFile), "Update.exe")
@@ -392,7 +463,7 @@ func (w WindowStats) StateSummary() string {
 	}
 }
 
-// InspectDiscordWindows counts running Discord.exe processes and classifies their top-level windows.
+// InspectDiscordWindows counts running Discord.exe / Update.exe processes and classifies their top-level windows.
 func InspectDiscordWindows(discordDir string) (WindowStats, error) {
 	discordPIDs, updaterPIDs, err := FindDiscordProcesses(discordDir)
 	if err != nil {
@@ -402,12 +473,15 @@ func InspectDiscordWindows(discordDir string) (WindowStats, error) {
 		ProcessCount: len(discordPIDs),
 		UpdaterCount: len(updaterPIDs),
 	}
-	if len(discordPIDs) == 0 {
+	if len(discordPIDs) == 0 && len(updaterPIDs) == 0 {
 		return stats, nil
 	}
 
-	pidSet := make(map[uint32]struct{}, len(discordPIDs))
+	pidSet := make(map[uint32]struct{}, len(discordPIDs)+len(updaterPIDs))
 	for _, pid := range discordPIDs {
+		pidSet[pid] = struct{}{}
+	}
+	for _, pid := range updaterPIDs {
 		pidSet[pid] = struct{}{}
 	}
 

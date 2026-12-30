@@ -31,6 +31,8 @@ var checkEndpoints = []string{
 	"https://discord.com/api/v10/gateway",
 	"https://gateway.discord.gg",
 	"https://cdn.discordapp.com",
+	"https://discord.com/api/updates/stable?platform=win",
+	"https://dl.discordapp.net",
 }
 
 func main() {
@@ -244,7 +246,14 @@ func runLauncher(
 	}
 
 	pxy.EnableStartupErrorLog(60*time.Second, 20)
-	if _, err := launcher.LaunchDiscord(target, proxyAddr); err != nil {
+	if _, err := launcher.LaunchDiscordWithExitHook(target, proxyAddr, func(pid int, exitCode int, waitErr error) {
+		logger.Info("Discord alt sureci sonlandi",
+			"pid", pid,
+			"exit_code", exitCode,
+			"target", target.Path,
+			"err", waitErr,
+		)
+	}); err != nil {
 		logger.Error("Discord baslatilamadi", "err", err)
 		launcher.ShowErrorWithLogOption("Loom - Discord Başlatılamadı",
 			fmt.Sprintf("Discord başlatılamadı:\n%v", err), logPath)
@@ -252,7 +261,7 @@ func runLauncher(
 	}
 	logger.Info("Discord baslatildi, surec agaci izleniyor")
 
-	go logPostLaunchWindowState(ctx, logger, discordDir)
+	go logPostLaunchWindowState(ctx, logger, discordDir, pxy)
 
 	var updateWG sync.WaitGroup
 	if !noUpdate {
@@ -262,13 +271,17 @@ func runLauncher(
 	err = launcher.MonitorAndRecoverDiscord(ctx, discordDir, target, proxyAddr, launcher.RecoveryConfig{}, logger,
 		func(reason string, oldTarget, newTarget launcher.LaunchTarget, attempt int) {
 			pxy.EnableStartupErrorLog(60*time.Second, 20)
-			go logPostLaunchWindowState(ctx, logger, discordDir)
+			go logPostLaunchWindowState(ctx, logger, discordDir, pxy)
 		})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		logger.Warn("surec izleme uyarisi", "err", err)
 	}
 	updateWG.Wait()
-	logger.Info("Discord kapandi, Loom sonlaniyor")
+	proxyConns, proxyErrs := pxy.Stats()
+	logger.Info("Discord kapandi, Loom sonlaniyor",
+		"proxy_conns", proxyConns,
+		"proxy_errors", proxyErrs,
+	)
 	return 0
 }
 
@@ -361,7 +374,7 @@ func probeEndpoint(ctx context.Context, proxyURL *url.URL, endpoint string) (int
 	return resp.StatusCode, latency, nil
 }
 
-func logPostLaunchWindowState(ctx context.Context, logger *slog.Logger, discordDir string) {
+func logPostLaunchWindowState(ctx context.Context, logger *slog.Logger, discordDir string, pxy *proxy.Server) {
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 
@@ -377,6 +390,11 @@ func logPostLaunchWindowState(ctx context.Context, logger *slog.Logger, discordD
 		return
 	}
 
+	var proxyConns, proxyErrs int64
+	if pxy != nil {
+		proxyConns, proxyErrs = pxy.Stats()
+	}
+
 	logger.Info("discord baslatma sonrasi durum",
 		"process_count", stats.ProcessCount,
 		"updater_count", stats.UpdaterCount,
@@ -384,6 +402,8 @@ func logPostLaunchWindowState(ctx context.Context, logger *slog.Logger, discordD
 		"minimized_windows", stats.MinimizedWindows,
 		"hidden_windows", stats.HiddenWindows,
 		"window_state", stats.StateSummary(),
+		"proxy_conns", proxyConns,
+		"proxy_errors", proxyErrs,
 	)
 }
 

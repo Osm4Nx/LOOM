@@ -30,11 +30,15 @@ func TestAllowlistMatch(t *testing.T) {
 	shouldMatch := []string{
 		"discord.com",
 		"DISCORD.COM:443",
+		"updates.discord.com",
 		"gateway.discord.gg",
 		"cdn.discordapp.com.",
+		"dl.discordapp.net",
 		"media.discordapp.net:443",
 		"discord.gg",
 		"voice.discord.media",
+		"discordcdn.com",
+		"media.discordcdn.com:443",
 	}
 	for _, host := range shouldMatch {
 		if !al.Match(host) {
@@ -526,7 +530,7 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func TestProxyStartupDiscordErrorLogCap(t *testing.T) {
+func TestProxyRateLimitedDiagnosticsAndStats(t *testing.T) {
 	var logBuf syncBuffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
@@ -560,19 +564,32 @@ func TestProxyStartupDiscordErrorLogCap(t *testing.T) {
 		_, _ = io.ReadAll(c)
 	}
 
-	for range 25 {
+	for range 10 {
 		sendConnect("discord.com")
 	}
-	for range 3 {
+	for range 4 {
+		sendConnect("dl.discordapp.net")
+	}
+	for range 5 {
 		sendConnect("example.org")
 	}
 
-	logs := logBuf.String()
-	got := strings.Count(logs, "proxy discord baglanti hatasi")
-	if got != 20 {
-		t.Fatalf("expected capped 20 Discord error warnings, got %d\nlogs:\n%s", got, logs)
+	conns, errs := srv.Stats()
+	if conns != 19 {
+		t.Fatalf("Stats() conns = %d, want 19", conns)
 	}
-	if strings.Contains(logs, "example.org") {
-		t.Fatalf("non-Discord domain should not be logged:\n%s", logs)
+	if errs != 19 {
+		t.Fatalf("Stats() errs = %d, want 19", errs)
+	}
+
+	logs := logBuf.String()
+	if got := strings.Count(logs, `host=discord.com`); got != 1 {
+		t.Fatalf("expected rate-limited 1 warn for discord.com, got %d\nlogs:\n%s", got, logs)
+	}
+	if got := strings.Count(logs, `host=dl.discordapp.net`); got != 1 {
+		t.Fatalf("expected rate-limited 1 warn for dl.discordapp.net, got %d\nlogs:\n%s", got, logs)
+	}
+	if got := strings.Count(logs, `reason=allowlist_bypass host=example.org`); got != 1 {
+		t.Fatalf("expected rate-limited 1 allowlist_bypass warn for example.org, got %d\nlogs:\n%s", got, logs)
 	}
 }

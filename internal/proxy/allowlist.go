@@ -13,6 +13,7 @@ func DefaultDiscordDomains() []string {
 		"discordapp.net",
 		"discord.gg",
 		"discord.media",
+		"discordcdn.com",
 	}
 }
 

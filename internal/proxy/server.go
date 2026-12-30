@@ -35,11 +35,13 @@ type Server struct {
 	lastConnReason string
 	lastConnErr    error
 
-	diagMu        sync.RWMutex
-	diagStart     time.Time
-	diagWindow    time.Duration
-	diagMaxWarns  int32
-	diagWarnCount atomic.Int32
+	totalConns  atomic.Int64
+	totalErrors atomic.Int64
+
+	warnMu       sync.Mutex
+	warnEnabled  bool
+	warnInterval time.Duration
+	warnLast     map[string]time.Time
 }
 
 // Option configures a proxy Server.
@@ -92,45 +94,72 @@ func NewServer(resolver *dns.Resolver, spec StrategySpec, opts ...Option) *Serve
 	return s
 }
 
-// EnableStartupErrorLog logs up to maxWarns WARN entries for Discord connection errors
-// occurring within window from now (preventing unbounded log growth).
-func (s *Server) EnableStartupErrorLog(window time.Duration, maxWarns int) {
+// EnableStartupErrorLog activates rate-limited WARN logging per unique (host, reason)
+// so connection diagnostics never spam loom.log while still capturing late updater failures.
+func (s *Server) EnableStartupErrorLog(window time.Duration, _ int) {
 	if window <= 0 {
 		window = 60 * time.Second
 	}
-	if maxWarns <= 0 {
-		maxWarns = 20
-	}
-	s.diagMu.Lock()
-	s.diagStart = time.Now()
-	s.diagWindow = window
-	s.diagMaxWarns = int32(maxWarns)
-	s.diagWarnCount.Store(0)
-	s.diagMu.Unlock()
+	s.warnMu.Lock()
+	s.warnEnabled = true
+	s.warnInterval = window
+	s.warnLast = make(map[string]time.Time)
+	s.warnMu.Unlock()
 }
 
-func (s *Server) logDiscordError(stage, host string, err error) {
-	if s.logger == nil || err == nil || !s.allowlist.Match(host) {
+// Stats returns cumulative CONNECT connection count and error count observed by the proxy.
+func (s *Server) Stats() (conns int64, errs int64) {
+	return s.totalConns.Load(), s.totalErrors.Load()
+}
+
+func (s *Server) logRateLimitedWarn(reason, host string, err error) {
+	if s.logger == nil {
 		return
 	}
 
-	s.diagMu.RLock()
-	start := s.diagStart
-	window := s.diagWindow
-	limit := s.diagMaxWarns
-	s.diagMu.RUnlock()
-
-	if window <= 0 || start.IsZero() || time.Since(start) > window {
+	now := time.Now()
+	s.warnMu.Lock()
+	enabled := s.warnEnabled
+	interval := s.warnInterval
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	if !enabled {
+		s.warnMu.Unlock()
 		return
 	}
-	if s.diagWarnCount.Add(1) > limit {
+	if s.warnLast == nil {
+		s.warnLast = make(map[string]time.Time)
+	}
+	key := host + "|" + reason
+	if last, ok := s.warnLast[key]; ok && now.Sub(last) < interval {
+		s.warnMu.Unlock()
 		return
 	}
+	if len(s.warnLast) >= 128 {
+		for k, ts := range s.warnLast {
+			if now.Sub(ts) >= interval {
+				delete(s.warnLast, k)
+			}
+		}
+		if len(s.warnLast) >= 128 {
+			s.warnLast = make(map[string]time.Time)
+		}
+	}
+	s.warnLast[key] = now
+	s.warnMu.Unlock()
 
-	s.logger.Warn("proxy discord baglanti hatasi",
-		"stage", stage,
+	if err != nil {
+		s.logger.Warn("proxy baglanti uyarisi",
+			"reason", reason,
+			"host", host,
+			"err", err,
+		)
+		return
+	}
+	s.logger.Warn("proxy baglanti uyarisi",
+		"reason", reason,
 		"host", host,
-		"err", err,
 	)
 }
 
@@ -255,33 +284,41 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 		return
 	}
 
+	s.totalConns.Add(1)
+	isDiscord := s.allowlist.Match(host)
+	if !isDiscord {
+		s.logRateLimitedWarn("allowlist_bypass", host, nil)
+	}
+
 	dialCtx, cancel := context.WithTimeout(ctx, s.handshakeTimeout)
 	remote, err := dialTarget(dialCtx, s.resolver, host, port, s.handshakeTimeout, s.customDial)
 	cancel()
 	if err != nil {
+		s.totalErrors.Add(1)
 		s.recordConnectError(err)
-		stage := "connect_dial"
+		reason := "connect_dial"
 		if errors.Is(err, ErrDoH) {
-			stage = "connect_doh"
+			reason = "connect_doh"
 		}
-		s.logDiscordError(stage, host, err)
+		s.logRateLimitedWarn(reason, host, err)
 		_ = writeAll(conn, []byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		return
 	}
 	defer remote.Close()
 
 	if err := writeAll(conn, []byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		s.totalErrors.Add(1)
 		return
 	}
 
-	isDiscord := s.allowlist.Match(host)
 	if isDiscord {
 		_ = conn.SetReadDeadline(time.Now().Add(s.handshakeTimeout))
 		initial, isClientHello, err := ReadInitialRecord(conn)
 		_ = conn.SetReadDeadline(time.Time{})
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				s.logDiscordError("tls_read", host, err)
+				s.totalErrors.Add(1)
+				s.logRateLimitedWarn("tls_read", host, err)
 			}
 			return
 		}
@@ -289,12 +326,14 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 		if len(initial) > 0 {
 			if isClientHello {
 				if err := WriteClientHello(remote, initial, s.Strategy()); err != nil {
-					s.logDiscordError("tls_write", host, err)
+					s.totalErrors.Add(1)
+					s.logRateLimitedWarn("tls_write", host, err)
 					return
 				}
 			} else {
 				if err := writeAll(remote, initial); err != nil {
-					s.logDiscordError("tls_write", host, err)
+					s.totalErrors.Add(1)
+					s.logRateLimitedWarn("tls_write", host, err)
 					return
 				}
 			}
@@ -302,7 +341,8 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	}
 
 	if err := Relay(conn, remote); err != nil && isDiscord {
-		s.logDiscordError("tls_relay", host, err)
+		s.totalErrors.Add(1)
+		s.logRateLimitedWarn("tls_relay", host, err)
 	}
 }
 

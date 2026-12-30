@@ -2,6 +2,15 @@
 
 All notable changes to **Loom** are documented in this file.
 
+## [1.1.1] - 2026-12-30
+
+### Fixed
+- Process inspection & path matching for Turkish Unicode usernames (e.g. `Anıl` with `ı`, `CİHAN` with `İ`) and Windows 8.3 short paths (`ANL~1`) using `GetLongPathNameW`, `filepath.EvalSymlinks`, and `os.SameFile` ancestor traversal.
+- Prevented premature `process_count=0` exit when `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` fails on an active `Discord.exe` or child `Update.exe` (counted with `path_unknown=true` fallback).
+- Added `Update.exe` windows to `InspectDiscordWindows` so Discord's update splash screen is properly tracked.
+- Passed child-scoped `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables to Discord and its built-in updater, plus added `discordcdn.com` to the proxy allowlist.
+- Added rate-limited per-`(host, reason)` proxy diagnostics, `proxy_conns`/`proxy_errors` stats, child process `exit_code` logging, and updater endpoints in `--check`.
+
 ## [1.1.0] - 2026-12-30
 
 ### Added

@@ -56,7 +56,16 @@ func MonitorAndRecoverDiscord(ctx context.Context, discordDir string, initialTar
 			return CloseExistingDiscord(c, discordDir, 5*time.Second)
 		},
 		LaunchDiscord: func(t LaunchTarget) error {
-			_, err := LaunchDiscord(t, proxyAddr)
+			_, err := LaunchDiscordWithExitHook(t, proxyAddr, func(pid int, exitCode int, waitErr error) {
+				if logger != nil {
+					logger.Info("Discord alt sureci sonlandi",
+						"pid", pid,
+						"exit_code", exitCode,
+						"target", t.Path,
+						"err", waitErr,
+					)
+				}
+			})
 			return err
 		},
 		OnRecovered: onRecovered,
@@ -127,6 +136,7 @@ func MonitorAndRecover(ctx context.Context, initialTarget LaunchTarget, cfg Reco
 	recoveries := 0
 	lastRecoveryAt := time.Time{}
 	limitWarned := false
+	warnedPathUnknown := false
 
 	attemptRecovery := func(reason string, nowTime time.Time) {
 		if recoveries >= maxRecoveries {
@@ -215,6 +225,33 @@ func MonitorAndRecover(ctx context.Context, initialTarget LaunchTarget, cfg Reco
 		snap, err := hooks.InspectProcesses()
 		if err != nil {
 			return err
+		}
+
+		if !warnedPathUnknown {
+			for _, p := range snap.Discord {
+				if p.PathUnknown {
+					warnedPathUnknown = true
+					logWarn("Discord surec yolu okunamadi, surec aktif sayiliyor",
+						"path_unknown", true,
+						"process", "Discord.exe",
+						"pid", p.PID,
+					)
+					break
+				}
+			}
+			if !warnedPathUnknown {
+				for _, p := range snap.Updaters {
+					if p.PathUnknown {
+						warnedPathUnknown = true
+						logWarn("Discord Update.exe yolu okunamadi, surec aktif sayiliyor",
+							"path_unknown", true,
+							"process", "Update.exe",
+							"pid", p.PID,
+						)
+						break
+					}
+				}
+			}
 		}
 
 		if len(snap.Updaters) > 0 {

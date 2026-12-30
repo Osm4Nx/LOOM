@@ -14,8 +14,10 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestFindDiscordBinarySemverOrderingAndFallback(t *testing.T) {
@@ -654,5 +656,162 @@ func TestMonitorAndRecoverUpdateStuckTimeout(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "Update.exe guvenlik zaman asimi asildi") {
 		t.Fatalf("expected timeout WARN log, got:\n%s", logBuf.String())
+	}
+}
+
+func TestTurkishAnilCihanAndShort83PathMatching(t *testing.T) {
+	root := t.TempDir()
+	userDirs := []string{
+		filepath.Join(root, "Anıl", "AppData", "Local", "Discord"),
+		filepath.Join(root, "CİHAN_ŞĞÜÖÇ", "AppData", "Local", "Discord"),
+	}
+
+	for _, base := range userDirs {
+		updPath := filepath.Join(base, "Update.exe")
+		appExe := filepath.Join(base, "app-1.0.9269", "Discord.exe")
+		nestedUpd := filepath.Join(base, "app-1.0.9269", "Update.exe")
+		for _, p := range []string{updPath, appExe, nestedUpd} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("bin"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if !isPathInDir(updPath, base) {
+			t.Fatalf("isPathInDir failed for direct updater %q in %q", updPath, base)
+		}
+		if !isPathInDir(nestedUpd, base) {
+			t.Fatalf("isPathInDir failed for nested path %q in %q", nestedUpd, base)
+		}
+		if !SameBinaryPath(appExe, filepath.Join(base, "app-1.0.9269", ".", "discord.exe")) {
+			t.Fatalf("SameBinaryPath failed for case/clean variant of %q", appExe)
+		}
+
+		// Test Windows 8.3 short path vs long Unicode path if volume generates 8.3 aliases.
+		if ptr, err := syscall.UTF16PtrFromString(appExe); err == nil {
+			buf := make([]uint16, 1024)
+			r1, _, _ := procGetShortPathNameW.Call(
+				uintptr(unsafe.Pointer(ptr)),
+				uintptr(unsafe.Pointer(&buf[0])),
+				uintptr(len(buf)),
+			)
+			if r1 > 0 && int(r1) < len(buf) {
+				shortExe := syscall.UTF16ToString(buf[:r1])
+				if !SameBinaryPath(shortExe, appExe) {
+					t.Fatalf("SameBinaryPath failed for 8.3 short=%q long=%q", shortExe, appExe)
+				}
+				if !isPathInDir(shortExe, base) {
+					t.Fatalf("isPathInDir failed for 8.3 short=%q in %q", shortExe, base)
+				}
+			}
+		}
+	}
+}
+
+func TestInspectProcessesOpenProcessAccessDeniedFallback(t *testing.T) {
+	entries := []processEntryInfo{
+		{PID: 4100, ParentPID: 100, ExeName: "Discord.exe"},
+		{PID: 4101, ParentPID: 4100, ExeName: "Update.exe"},
+		{PID: 9999, ParentPID: 50, ExeName: "Update.exe"}, // Unrelated non-Discord updater with denied query.
+	}
+
+	snap := inspectProcessesFromEntries(`C:\Users\Anıl\AppData\Local\Discord`, entries, func(uint32) string {
+		// Simulate OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) / QueryFullProcessImageNameW access denied.
+		return ""
+	})
+
+	if len(snap.Discord) != 1 || snap.Discord[0].PID != 4100 || !snap.Discord[0].PathUnknown {
+		t.Fatalf("expected Discord.exe PID 4100 preserved with PathUnknown=true, got %+v", snap.Discord)
+	}
+	if len(snap.Updaters) != 1 || snap.Updaters[0].PID != 4101 || !snap.Updaters[0].PathUnknown {
+		t.Fatalf("expected only child Update.exe PID 4101 preserved, got %+v", snap.Updaters)
+	}
+
+	// Verify MonitorAndRecover keeps Loom alive while PathUnknown Discord.exe is present and logs one WARN.
+	now := time.Unix(1_700_000_000, 0)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	poll := 0
+	err := MonitorAndRecover(context.Background(), LaunchTarget{
+		Path:    `C:\Users\Anıl\AppData\Local\Discord\app-1.0.9269\Discord.exe`,
+		Version: "1.0.9269",
+	}, RecoveryConfig{
+		PollInterval:      time.Millisecond,
+		StartupGrace:      2 * time.Second,
+		EmptyChecksToExit: 3,
+		PostUpdateSettle:  3 * time.Second,
+		Now:               clock,
+	}, RecoveryHooks{
+		Logger: logger,
+		InspectProcesses: func() (ProcessSnapshot, error) {
+			poll++
+			mu.Lock()
+			now = now.Add(2 * time.Second)
+			mu.Unlock()
+			if poll <= 5 {
+				return snap, nil
+			}
+			return ProcessSnapshot{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("MonitorAndRecover unexpected error: %v", err)
+	}
+	// 5 active polls + 2 Update.exe post-update settle polls (3s at 2s step) + 3 empty polls = 10.
+	if poll != 10 {
+		t.Fatalf("expected 10 polls (5 active + 2 settle + 3 empty), got %d", poll)
+	}
+	logs := logBuf.String()
+	if got := strings.Count(logs, "path_unknown=true"); got != 1 {
+		t.Fatalf("expected single path_unknown=true WARN, got %d\nlogs:\n%s", got, logs)
+	}
+}
+
+func TestBuildLaunchEnvProxyVars(t *testing.T) {
+	base := []string{
+		"PATH=C:\\Windows\\System32",
+		"http_proxy=http://10.0.0.1:8888",
+		"HTTPS_PROXY=http://old:9999",
+		"ALL_PROXY=socks5://old:1080",
+		"NO_PROXY=*",
+		"LOCALAPPDATA=C:\\Users\\Anıl\\AppData\\Local",
+	}
+
+	got := BuildLaunchEnv(base, "127.0.0.1:54321")
+	kv := make(map[string]string, len(got))
+	for _, entry := range got {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", entry)
+		}
+		kv[k] = v
+	}
+
+	if kv["PATH"] != `C:\Windows\System32` || kv["LOCALAPPDATA"] != `C:\Users\Anıl\AppData\Local` {
+		t.Fatalf("base env vars lost: %+v", kv)
+	}
+	if kv["HTTP_PROXY"] != "http://127.0.0.1:54321" {
+		t.Fatalf("HTTP_PROXY = %q", kv["HTTP_PROXY"])
+	}
+	if kv["HTTPS_PROXY"] != "http://127.0.0.1:54321" {
+		t.Fatalf("HTTPS_PROXY = %q", kv["HTTPS_PROXY"])
+	}
+	if kv["ALL_PROXY"] != "http://127.0.0.1:54321" {
+		t.Fatalf("ALL_PROXY = %q", kv["ALL_PROXY"])
+	}
+	if kv["NO_PROXY"] != "localhost,127.0.0.1" {
+		t.Fatalf("NO_PROXY = %q", kv["NO_PROXY"])
+	}
+	if _, exists := kv["http_proxy"]; exists {
+		t.Fatalf("stale lowercase http_proxy should be stripped")
 	}
 }

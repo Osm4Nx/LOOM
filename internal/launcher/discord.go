@@ -102,22 +102,74 @@ func BuildLaunchArgs(target LaunchTarget, proxyAddr string) []string {
 	return []string{proxyFlag, bypassFlag}
 }
 
-// LaunchDiscord starts target asynchronously with an explicitly visible window
-// and clean inherited environment (never setting HTTP_PROXY/HTTPS_PROXY), and reaps
-// the child exit status in the background.
+// BuildLaunchEnv preserves baseEnv while stripping any existing proxy variables
+// and injecting HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY scoped strictly
+// to the launched Discord child process (and its updater subprocesses).
+func BuildLaunchEnv(baseEnv []string, proxyAddr string) []string {
+	proxyURL := "http://" + proxyAddr
+	out := make([]string, 0, len(baseEnv)+4)
+	for _, entry := range baseEnv {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if !hasEq {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(key)) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out,
+		"HTTP_PROXY="+proxyURL,
+		"HTTPS_PROXY="+proxyURL,
+		"ALL_PROXY="+proxyURL,
+		"NO_PROXY=localhost,127.0.0.1",
+	)
+	return out
+}
+
+// LaunchDiscord starts target asynchronously with an explicitly visible window,
+// proxy CLI flags, and child-scoped proxy environment variables.
 func LaunchDiscord(target LaunchTarget, proxyAddr string) (*os.Process, error) {
+	return LaunchDiscordWithExitHook(target, proxyAddr, nil)
+}
+
+// LaunchDiscordWithExitHook starts target like LaunchDiscord and invokes onExit
+// when cmd.Wait() observes the launched child process exit.
+func LaunchDiscordWithExitHook(
+	target LaunchTarget,
+	proxyAddr string,
+	onExit func(pid int, exitCode int, err error),
+) (*os.Process, error) {
 	args := BuildLaunchArgs(target, proxyAddr)
 	cmd := exec.Command(target.Path, args...)
 	cmd.Dir = filepath.Dir(target.Path)
-	cmd.Env = os.Environ()
+	cmd.Env = BuildLaunchEnv(os.Environ(), proxyAddr)
 	configureVisibleProcess(cmd)
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("launcher: start %s: %w", target.Path, err)
 	}
 
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		if onExit != nil {
+			code := 0
+			if waitErr != nil {
+				var exitErr *exec.ExitError
+				if errors.As(waitErr, &exitErr) {
+					code = exitErr.ExitCode()
+				} else {
+					code = -1
+				}
+			}
+			onExit(pid, code, waitErr)
+		}
 	}()
 
 	return cmd.Process, nil
