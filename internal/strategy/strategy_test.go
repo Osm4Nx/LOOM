@@ -288,7 +288,7 @@ func TestManagerFastPathAndFallback(t *testing.T) {
 	})
 }
 
-func generateCertForHost(t *testing.T, host string) (tls.Certificate, *x509.CertPool) {
+func generateCertForHosts(t *testing.T, hosts ...string) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -296,12 +296,12 @@ func generateCertForHost(t *testing.T, host string) (tls.Certificate, *x509.Cert
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: host},
+		Subject:      pkix.Name{CommonName: hosts[0]},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{host},
+		DNSNames:     hosts,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
@@ -320,8 +320,8 @@ func generateCertForHost(t *testing.T, host string) (tls.Certificate, *x509.Cert
 }
 
 func TestManagerEndToEndWithMockDoHAndGateway(t *testing.T) {
-	// 1. Mock Discord gateway TLS server for discord.com.
-	cert, gwPool := generateCertForHost(t, "discord.com")
+	// 1. Mock Discord gateway + updates TLS server for discord.com and updates.discord.com.
+	cert, gwPool := generateCertForHosts(t, "discord.com", "updates.discord.com")
 	gwLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS12,
@@ -338,7 +338,8 @@ func TestManagerEndToEndWithMockDoHAndGateway(t *testing.T) {
 				_, _ = w.Write([]byte(`{"url":"wss://gateway.discord.gg"}`))
 				return
 			}
-			http.NotFound(w, r)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
 		}),
 	}
 	go func() { _ = gwSrv.Serve(gwLn) }()
@@ -346,7 +347,7 @@ func TestManagerEndToEndWithMockDoHAndGateway(t *testing.T) {
 
 	_, gwPort, _ := net.SplitHostPort(gwLn.Addr().String())
 
-	// 2. Mock DoH server resolving discord.com -> 127.0.0.1.
+	// 2. Mock DoH server resolving queried hosts -> 127.0.0.1.
 	dohSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q, _ := io.ReadAll(r.Body)
 		resp := make([]byte, len(q))
@@ -390,6 +391,7 @@ func TestManagerEndToEndWithMockDoHAndGateway(t *testing.T) {
 		proxyAddr,
 		WithConfigPath(cfgPath),
 		WithProbeURL("https://discord.com:"+gwPort+"/api/v10/gateway"),
+		WithSecondaryProbeURL("https://updates.discord.com:"+gwPort+"/"),
 		WithTLSConfig(&tls.Config{RootCAs: gwPool, MinVersion: tls.VersionTLS12}),
 	)
 
@@ -407,5 +409,98 @@ func TestManagerEndToEndWithMockDoHAndGateway(t *testing.T) {
 	}
 	if cfg.LastStrategy != "tlsrec_sni_mid" || cfg.DoHProvider != "local-doh" {
 		t.Fatalf("unexpected persisted config: %+v", cfg)
+	}
+}
+
+func TestManagerDualProbeRejectsStrategyWhenUpdatesFails(t *testing.T) {
+	cert, gwPool := generateCertForHosts(t, "discord.com", "updates.discord.com")
+	gwLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gwLn.Close()
+
+	gwSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v10/gateway" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"url":"wss://gateway.discord.gg"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = gwSrv.Serve(gwLn) }()
+	defer gwSrv.Close()
+	_, gwPort, _ := net.SplitHostPort(gwLn.Addr().String())
+
+	// Listener that drops connections immediately after receiving ClientHello to simulate DPI RST.
+	rstLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rstLn.Close()
+	go func() {
+		for {
+			c, err := rstLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				buf := make([]byte, 2048)
+				_, _ = conn.Read(buf)
+				_ = conn.Close()
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var pxy *proxy.Server
+	pxy = proxy.NewServer(
+		dns.NewResolver(),
+		DefaultStrategies()[0],
+		proxy.WithDialContext(func(dctx context.Context, network, addr string) (net.Conn, error) {
+			// Weak first strategy passes discord.com, but gets RST on updates.discord.com.
+			if pxy.Strategy().Name == "tlsrec_sni_mid" && strings.HasPrefix(addr, "updates.discord.com:") {
+				return (&net.Dialer{}).DialContext(dctx, "tcp", rstLn.Addr().String())
+			}
+			return (&net.Dialer{}).DialContext(dctx, "tcp", gwLn.Addr().String())
+		}),
+	)
+	proxyAddr, err := pxy.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pxy.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr := NewManager(
+		nil,
+		pxy,
+		proxyAddr,
+		WithConfigPath(cfgPath),
+		WithProbeURL("https://discord.com:"+gwPort+"/api/v10/gateway"),
+		WithSecondaryProbeURL("https://updates.discord.com:"+gwPort+"/"),
+		WithTLSConfig(&tls.Config{RootCAs: gwPool, MinVersion: tls.VersionTLS12}),
+	)
+
+	res, err := mgr.Select(ctx)
+	if err != nil {
+		t.Fatalf("Manager.Select error: %v", err)
+	}
+	if res.Strategy.Name != "tlsrec_sni_plus_tcp" {
+		t.Fatalf("expected weak strategy rejected and tlsrec_sni_plus_tcp selected, got %q", res.Strategy.Name)
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LastStrategy != "tlsrec_sni_plus_tcp" {
+		t.Fatalf("persisted LastStrategy = %q, want tlsrec_sni_plus_tcp", cfg.LastStrategy)
 	}
 }

@@ -22,7 +22,7 @@ const (
 	outputEmbedICOPath = "internal/installer/loom.ico"
 	outputSYSO         = "cmd/loom/rsrc_windows_amd64.syso"
 
-	defaultVersion = "1.1.1"
+	defaultVersion = "1.1.2"
 )
 
 var iconSizes = []int{16, 24, 32, 48, 64, 96, 128, 256}

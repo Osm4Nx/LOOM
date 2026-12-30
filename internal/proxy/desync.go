@@ -34,6 +34,8 @@ type StrategySpec struct {
 func WriteClientHello(conn net.Conn, record []byte, spec StrategySpec) error {
 	if tc, ok := unwrapTCPConn(conn); ok {
 		_ = tc.SetNoDelay(true)
+	} else if nd, ok := conn.(interface{ SetNoDelay(bool) error }); ok {
+		_ = nd.SetNoDelay(true)
 	}
 
 	chunks := buildChunks(record, spec)

@@ -28,6 +28,17 @@ func dialTarget(
 	timeout time.Duration,
 	customDial func(ctx context.Context, network, addr string) (net.Conn, error),
 ) (net.Conn, error) {
+	return dialTargetAttempt(ctx, resolver, host, port, timeout, 0, customDial)
+}
+
+func dialTargetAttempt(
+	ctx context.Context,
+	resolver *dns.Resolver,
+	host, port string,
+	timeout time.Duration,
+	attempt int,
+	customDial func(ctx context.Context, network, addr string) (net.Conn, error),
+) (net.Conn, error) {
 	if customDial != nil {
 		conn, err := customDial(ctx, "tcp", net.JoinHostPort(host, port))
 		if err != nil {
@@ -48,7 +59,12 @@ func dialTarget(
 	}
 
 	var errs []error
-	for _, addr := range addrs {
+	start := 0
+	if len(addrs) > 0 && attempt > 0 {
+		start = attempt % len(addrs)
+	}
+	for i := range len(addrs) {
+		addr := addrs[(start+i)%len(addrs)]
 		target := net.JoinHostPort(addr.String(), port)
 		conn, err := dialer.DialContext(ctx, "tcp", target)
 		if err == nil {

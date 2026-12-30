@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	DefaultProbeURL     = "https://discord.com/api/v10/gateway"
-	defaultProbeTimeout = 6 * time.Second
+	DefaultProbeURL          = "https://discord.com/api/v10/gateway"
+	DefaultSecondaryProbeURL = "https://updates.discord.com"
+	defaultProbeTimeout      = 6 * time.Second
 )
 
 var (
@@ -53,17 +54,18 @@ type WarmUpResult struct {
 
 // Manager coordinates DNS warm-up, strategy probing, fast-path startup verification, and atomic persistence.
 type Manager struct {
-	resolver     *dns.Resolver
-	server       *proxy.Server
-	proxyAddr    string
-	strategies   []proxy.StrategySpec
-	configPath   string
-	probeURL     string
-	probeTimeout time.Duration
-	tlsConfig    *tls.Config
-	logger       *slog.Logger
-	clock        func() time.Time
-	probeFn      func(ctx context.Context, spec proxy.StrategySpec) ProbeResult
+	resolver          *dns.Resolver
+	server            *proxy.Server
+	proxyAddr         string
+	strategies        []proxy.StrategySpec
+	configPath        string
+	probeURL          string
+	secondaryProbeURL string
+	probeTimeout      time.Duration
+	tlsConfig         *tls.Config
+	logger            *slog.Logger
+	clock             func() time.Time
+	probeFn           func(ctx context.Context, spec proxy.StrategySpec) ProbeResult
 }
 
 // Option configures a strategy Manager.
@@ -91,6 +93,13 @@ func WithProbeURL(rawURL string) Option {
 		if rawURL != "" {
 			m.probeURL = rawURL
 		}
+	}
+}
+
+// WithSecondaryProbeURL overrides the secondary updater probe URL (pass "" to disable).
+func WithSecondaryProbeURL(rawURL string) Option {
+	return func(m *Manager) {
+		m.secondaryProbeURL = rawURL
 	}
 }
 
@@ -139,20 +148,36 @@ func WithProbeFunc(fn func(ctx context.Context, spec proxy.StrategySpec) ProbeRe
 func NewManager(resolver *dns.Resolver, server *proxy.Server, proxyAddr string, opts ...Option) *Manager {
 	cfgPath, _ := DefaultConfigPath()
 	m := &Manager{
-		resolver:     resolver,
-		server:       server,
-		proxyAddr:    proxyAddr,
-		strategies:   DefaultStrategies(),
-		configPath:   cfgPath,
-		probeURL:     DefaultProbeURL,
-		probeTimeout: defaultProbeTimeout,
-		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		clock:        time.Now,
+		resolver:          resolver,
+		server:            server,
+		proxyAddr:         proxyAddr,
+		strategies:        DefaultStrategies(),
+		configPath:        cfgPath,
+		probeURL:          DefaultProbeURL,
+		secondaryProbeURL: DefaultSecondaryProbeURL,
+		probeTimeout:      defaultProbeTimeout,
+		logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		clock:             time.Now,
 	}
 	for _, opt := range opts {
 		opt(m)
 	}
 	return m
+}
+
+// Strategies returns a copy of the configured strategy ladder.
+func (m *Manager) Strategies() []proxy.StrategySpec {
+	out := make([]proxy.StrategySpec, len(m.strategies))
+	copy(out, m.strategies)
+	return out
+}
+
+// PromoteStrategy applies a runtime-escalated strategy to the proxy server and persists it.
+func (m *Manager) PromoteStrategy(spec proxy.StrategySpec) error {
+	if m.server != nil {
+		m.server.SetStrategy(spec)
+	}
+	return m.persist(spec.Name)
 }
 
 // WarmUpDNS resolves the probe host via DoH before strategy scanning so probe timeouts
@@ -191,6 +216,14 @@ func (m *Manager) WarmUpDNS(ctx context.Context) (WarmUpResult, error) {
 		"latency_ms", latency.Milliseconds(),
 	)
 
+	if m.secondaryProbeURL != "" {
+		if secU, parseErr := url.Parse(m.secondaryProbeURL); parseErr == nil && secU.Hostname() != "" && !strings.EqualFold(secU.Hostname(), host) {
+			if _, secErr := m.resolver.Resolve(ctx, secU.Hostname()); secErr != nil {
+				m.logger.Warn("ikincil dns on-isitma uyarisi", "host", secU.Hostname(), "err", secErr)
+			}
+		}
+	}
+
 	return WarmUpResult{
 		Host:     host,
 		Provider: provider,
@@ -228,7 +261,7 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 
 	tr := &http.Transport{
 		Proxy:             http.ProxyURL(proxyURL),
-		TLSClientConfig:   m.tlsConfig,
+		TLSClientConfig:   buildProbeTLSConfig(m.tlsConfig),
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: false,
 	}
@@ -318,8 +351,73 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 		return res
 	}
 
+	if m.secondaryProbeURL != "" {
+		secCtx, secCancel := context.WithTimeout(ctx, m.probeTimeout)
+		secReq, secReqErr := http.NewRequestWithContext(secCtx, http.MethodGet, m.secondaryProbeURL, nil)
+		if secReqErr != nil {
+			secCancel()
+			res.Reason = "http_err"
+			res.Err = secReqErr
+			res.Latency = m.clock().Sub(start)
+			return res
+		}
+		secReq.Header.Set("User-Agent", version.UserAgent())
+
+		secResp, secErr := client.Do(secReq)
+		if secErr != nil {
+			secCancel()
+			res.Reason = classifyProbeError(secErr, m.server)
+			res.Err = fmt.Errorf("secondary probe %s: %w", m.secondaryProbeURL, secErr)
+			res.Latency = m.clock().Sub(start)
+			m.logger.Warn("ikincil strateji probu basarisiz",
+				"strategy", spec.Name,
+				"target", m.secondaryProbeURL,
+				"reason", res.Reason,
+				"latency_ms", res.Latency.Milliseconds(),
+				"err", res.Err,
+			)
+			return res
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(secResp.Body, 4096))
+		_ = secResp.Body.Close()
+		secCancel()
+		if secResp.StatusCode >= http.StatusInternalServerError {
+			res.Reason = "http_err"
+			res.Err = fmt.Errorf("secondary probe %s HTTP %d", m.secondaryProbeURL, secResp.StatusCode)
+			res.Latency = m.clock().Sub(start)
+			m.logger.Warn("ikincil strateji probu basarisiz",
+				"strategy", spec.Name,
+				"target", m.secondaryProbeURL,
+				"reason", res.Reason,
+				"status", secResp.StatusCode,
+				"latency_ms", res.Latency.Milliseconds(),
+			)
+			return res
+		}
+	}
+
 	res.GatewayURL = payload.URL
+	res.Latency = m.clock().Sub(start)
 	return res
+}
+
+// buildProbeTLSConfig enforces Post-Quantum X25519MLKEM768 key share curves so probe
+// ClientHello packets exceed ~1500 bytes, matching Chromium/Discord DPI behavior.
+func buildProbeTLSConfig(base *tls.Config) *tls.Config {
+	var cfg *tls.Config
+	if base != nil {
+		cfg = base.Clone()
+	} else {
+		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	if len(cfg.CurvePreferences) == 0 {
+		cfg.CurvePreferences = []tls.CurveID{
+			tls.X25519MLKEM768,
+			tls.X25519,
+			tls.CurveP256,
+		}
+	}
+	return cfg
 }
 
 // Select warms up DoH, checks the cached strategy first, falls back through the ladder,

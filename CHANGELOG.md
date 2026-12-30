@@ -2,6 +2,13 @@
 
 All notable changes to **Loom** are documented in this file.
 
+## [1.1.2] - 2026-12-30
+
+### Added
+- Transparent runtime Early-RST strategy auto-escalation in `internal/proxy`: detects immediate TCP RST/EOF/timeout before `ServerHello`, retries harsher paced strategies (up to 5 attempts / 12s budget with resolved IP rotation), forwards seamlessly without failing Discord, and promotes the working strategy to `config.json`.
+- Dual-target Post-Quantum (`X25519MLKEM768`) startup probing in `internal/strategy` verifying both `https://discord.com/api/v10/gateway` and `https://updates.discord.com` before selecting a strategy.
+- Enforced `TCP_NODELAY` before ClientHello writes and tuned `3ms`–`5ms` pacing across harsher split tiers to prevent Windows TCP coalescing.
+
 ## [1.1.1] - 2026-12-30
 
 ### Fixed

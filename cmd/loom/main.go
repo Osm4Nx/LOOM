@@ -31,6 +31,7 @@ var checkEndpoints = []string{
 	"https://discord.com/api/v10/gateway",
 	"https://gateway.discord.gg",
 	"https://cdn.discordapp.com",
+	"https://updates.discord.com",
 	"https://discord.com/api/updates/stable?platform=win",
 	"https://dl.discordapp.net",
 }
@@ -238,6 +239,12 @@ func runLauncher(
 		"doh", resolver.ActiveProvider(),
 		"latency_ms", selected.Latency.Milliseconds(),
 	)
+
+	pxy.EnableEscalation(mgr.Strategies(), func(host string, oldSpec, newSpec proxy.StrategySpec, attempt int) {
+		if promoErr := mgr.PromoteStrategy(newSpec); promoErr != nil {
+			logger.Warn("yukseltilen strateji kaydedilemedi", "strategy", newSpec.Name, "err", promoErr)
+		}
+	})
 
 	if !noRestart {
 		if err := launcher.CloseExistingDiscord(ctx, discordDir, 5*time.Second); err != nil {

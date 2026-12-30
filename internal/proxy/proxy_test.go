@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -591,5 +592,289 @@ func TestProxyRateLimitedDiagnosticsAndStats(t *testing.T) {
 	}
 	if got := strings.Count(logs, `reason=allowlist_bypass host=example.org`); got != 1 {
 		t.Fatalf("expected rate-limited 1 allowlist_bypass warn for example.org, got %d\nlogs:\n%s", got, logs)
+	}
+}
+
+func startLocalHTTPSGatewayForProxyTest(t *testing.T, host string) (addr string, pool *x509.CertPool, closeFn func()) {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{host},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool = x509.NewCertPool()
+	pool.AddCert(cert)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	return ln.Addr().String(), pool, func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	}
+}
+
+func startImmediateRSTListener(t *testing.T) (addr string, closeFn func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				buf := make([]byte, 2048)
+				_, _ = conn.Read(buf)
+				_ = conn.Close()
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func TestProxyAutoEscalationOnEarlyRST(t *testing.T) {
+	tlsAddr, pool, stopTLS := startLocalHTTPSGatewayForProxyTest(t, "updates.discord.com")
+	defer stopTLS()
+	rstAddr, stopRST := startImmediateRSTListener(t)
+	defer stopRST()
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	ladder := []StrategySpec{
+		{Name: "tlsrec_sni_mid", Kind: SplitTLSRecSNIMid},
+		{Name: "tlsrec_sni_plus_tcp", Kind: SplitTLSRecSNIMid, SeparateTCP: true, InterDelay: time.Millisecond},
+		{Name: "tlsrec_1byte_sni_tcp", Kind: SplitTLSRec1AndSNI, SeparateTCP: true, InterDelay: time.Millisecond},
+	}
+
+	var dials atomic.Int32
+	srv := NewServer(
+		dns.NewResolver(),
+		ladder[0],
+		WithLogger(logger),
+		WithEarlyReadTimeout(time.Second),
+		WithEscalationBudget(5*time.Second),
+		WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			n := dials.Add(1)
+			// Fail first 2 dials (initial + 1st escalation) with RST/EOF, succeed on 3rd.
+			if n <= 2 {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", rstAddr)
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp", tlsAddr)
+		}),
+	)
+
+	var (
+		escMu      sync.Mutex
+		escCalled  bool
+		escOld     string
+		escNew     string
+		escAttempt int
+	)
+	escDone := make(chan struct{})
+	srv.EnableEscalation(ladder, func(host string, oldSpec, newSpec StrategySpec, attempt int) {
+		escMu.Lock()
+		escCalled = true
+		escOld = oldSpec.Name
+		escNew = newSpec.Name
+		escAttempt = attempt
+		escMu.Unlock()
+		close(escDone)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxyAddr, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	proxyURL, _ := url.Parse("http://" + proxyAddr)
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			DisableKeepAlives: true,
+		},
+		Timeout: 5 * time.Second,
+	}
+
+	resp, err := client.Get("https://updates.discord.com/")
+	if err != nil {
+		t.Fatalf("expected transparent escalation recovery, got error: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("unexpected response status=%d body=%q", resp.StatusCode, body)
+	}
+
+	select {
+	case <-escDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for onEscalate callback")
+	}
+
+	escMu.Lock()
+	if !escCalled || escOld != "tlsrec_sni_mid" || escNew != "tlsrec_1byte_sni_tcp" || escAttempt != 2 {
+		t.Fatalf("unexpected escalation callback: called=%v old=%q new=%q attempt=%d", escCalled, escOld, escNew, escAttempt)
+	}
+	escMu.Unlock()
+
+	if got := srv.Strategy().Name; got != "tlsrec_1byte_sni_tcp" {
+		t.Fatalf("active strategy = %q, want tlsrec_1byte_sni_tcp", got)
+	}
+	if !strings.Contains(logBuf.String(), "calisma zamani strateji yukseltildi") {
+		t.Fatalf("expected promotion INFO log, got:\n%s", logBuf.String())
+	}
+	if _, errs := srv.Stats(); errs != 0 {
+		t.Fatalf("expected 0 proxy errors after successful escalation, got %d", errs)
+	}
+}
+
+func TestProxyAutoEscalationAllFail(t *testing.T) {
+	rstAddr, stopRST := startImmediateRSTListener(t)
+	defer stopRST()
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	ladder := []StrategySpec{
+		{Name: "tlsrec_sni_mid", Kind: SplitTLSRecSNIMid},
+		{Name: "tlsrec_sni_plus_tcp", Kind: SplitTLSRecSNIMid, SeparateTCP: true, InterDelay: time.Millisecond},
+		{Name: "tlsrec_1byte_sni_tcp", Kind: SplitTLSRec1AndSNI, SeparateTCP: true, InterDelay: time.Millisecond},
+	}
+
+	srv := NewServer(
+		dns.NewResolver(),
+		ladder[0],
+		WithLogger(logger),
+		WithEarlyReadTimeout(500*time.Millisecond),
+		WithEscalationBudget(3*time.Second),
+		WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", rstAddr)
+		}),
+	)
+	srv.EnableStartupErrorLog(60*time.Second, 20)
+	srv.EnableEscalation(ladder, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxyAddr, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	proxyURL, _ := url.Parse("http://" + proxyAddr)
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+		},
+		Timeout: 4 * time.Second,
+	}
+
+	if _, err := client.Get("https://updates.discord.com/"); err == nil {
+		t.Fatal("expected error when all escalation candidates RST")
+	}
+
+	conns, errs := srv.Stats()
+	if conns != 1 || errs != 1 {
+		t.Fatalf("Stats() = (%d, %d), want (1, 1)", conns, errs)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "tried_strategies=tlsrec_sni_mid,tlsrec_sni_plus_tcp,tlsrec_1byte_sni_tcp") {
+		t.Fatalf("expected tried_strategies in WARN log, got:\n%s", logs)
+	}
+}
+
+func TestProxyNoEscalationAfterServerHello(t *testing.T) {
+	tlsAddr, pool, stopTLS := startLocalHTTPSGatewayForProxyTest(t, "discord.com")
+	defer stopTLS()
+
+	var dials atomic.Int32
+	var escCalls atomic.Int32
+
+	ladder := []StrategySpec{
+		{Name: "tlsrec_sni_mid", Kind: SplitTLSRecSNIMid},
+		{Name: "tlsrec_sni_plus_tcp", Kind: SplitTLSRecSNIMid, SeparateTCP: true, InterDelay: time.Millisecond},
+	}
+
+	srv := NewServer(
+		dns.NewResolver(),
+		ladder[0],
+		WithEarlyReadTimeout(time.Second),
+		WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, "tcp", tlsAddr)
+		}),
+	)
+	srv.EnableEscalation(ladder, func(string, StrategySpec, StrategySpec, int) {
+		escCalls.Add(1)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxyAddr, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	proxyURL, _ := url.Parse("http://" + proxyAddr)
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			DisableKeepAlives: true,
+		},
+		Timeout: 4 * time.Second,
+	}
+
+	resp, err := client.Get("https://discord.com/")
+	if err != nil {
+		t.Fatalf("happy path request error: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if dials.Load() != 1 {
+		t.Fatalf("expected exactly 1 upstream dial, got %d", dials.Load())
+	}
+	if escCalls.Load() != 0 {
+		t.Fatalf("expected 0 escalations after ServerHello, got %d", escCalls.Load())
 	}
 }

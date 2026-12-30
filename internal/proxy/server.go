@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +16,12 @@ import (
 	"loom/internal/dns"
 )
 
-const defaultHandshakeTimeout = 10 * time.Second
+const (
+	defaultHandshakeTimeout = 10 * time.Second
+	defaultEarlyReadTimeout = 3 * time.Second
+	defaultEscalationBudget = 12 * time.Second
+	defaultMaxEscalations   = 5
+)
 
 // Server is a loopback-only HTTP CONNECT proxy that applies DPI desync exclusively
 // to Discord domains.
@@ -24,6 +30,9 @@ type Server struct {
 	allowlist        *Allowlist
 	strategy         atomic.Pointer[StrategySpec]
 	handshakeTimeout time.Duration
+	earlyReadTimeout time.Duration
+	escalationBudget time.Duration
+	maxEscalations   int
 	customDial       func(ctx context.Context, network, addr string) (net.Conn, error)
 	logger           *slog.Logger
 
@@ -42,6 +51,12 @@ type Server struct {
 	warnEnabled  bool
 	warnInterval time.Duration
 	warnLast     map[string]time.Time
+
+	escMu      sync.RWMutex
+	escEnabled bool
+	escLadder  []StrategySpec
+	onEscalate func(host string, oldSpec, newSpec StrategySpec, attempt int)
+	escSeqMu   sync.Mutex
 }
 
 // Option configures a proxy Server.
@@ -80,12 +95,55 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
+// WithEarlyReadTimeout sets how long handleConn waits for upstream's initial ServerHello
+// bytes before triggering Early-RST strategy escalation.
+func WithEarlyReadTimeout(d time.Duration) Option {
+	return func(s *Server) {
+		if d > 0 {
+			s.earlyReadTimeout = d
+		}
+	}
+}
+
+// WithEscalationBudget caps total wall-clock time spent trying harsher strategies per connection.
+func WithEscalationBudget(d time.Duration) Option {
+	return func(s *Server) {
+		if d > 0 {
+			s.escalationBudget = d
+		}
+	}
+}
+
+// WithMaxEscalations caps how many harsher strategies are attempted on Early-RST.
+func WithMaxEscalations(n int) Option {
+	return func(s *Server) {
+		if n > 0 {
+			s.maxEscalations = n
+		}
+	}
+}
+
+// EnableEscalation turns on transparent live Early-RST strategy escalation after startup probing.
+func (s *Server) EnableEscalation(ladder []StrategySpec, onEscalate func(host string, oldSpec, newSpec StrategySpec, attempt int)) {
+	copied := make([]StrategySpec, len(ladder))
+	copy(copied, ladder)
+
+	s.escMu.Lock()
+	s.escEnabled = len(copied) > 0
+	s.escLadder = copied
+	s.onEscalate = onEscalate
+	s.escMu.Unlock()
+}
+
 // NewServer constructs an HTTP CONNECT proxy Server with the given resolver and initial strategy.
 func NewServer(resolver *dns.Resolver, spec StrategySpec, opts ...Option) *Server {
 	s := &Server{
 		resolver:         resolver,
 		allowlist:        NewAllowlist(nil),
 		handshakeTimeout: defaultHandshakeTimeout,
+		earlyReadTimeout: defaultEarlyReadTimeout,
+		escalationBudget: defaultEscalationBudget,
+		maxEscalations:   defaultMaxEscalations,
 	}
 	s.SetStrategy(spec)
 	for _, opt := range opts {
@@ -112,7 +170,7 @@ func (s *Server) Stats() (conns int64, errs int64) {
 	return s.totalConns.Load(), s.totalErrors.Load()
 }
 
-func (s *Server) logRateLimitedWarn(reason, host string, err error) {
+func (s *Server) logRateLimitedWarn(reason, host string, err error, extra ...any) {
 	if s.logger == nil {
 		return
 	}
@@ -149,18 +207,13 @@ func (s *Server) logRateLimitedWarn(reason, host string, err error) {
 	s.warnLast[key] = now
 	s.warnMu.Unlock()
 
+	attrs := make([]any, 0, 6+len(extra))
+	attrs = append(attrs, "reason", reason, "host", host)
 	if err != nil {
-		s.logger.Warn("proxy baglanti uyarisi",
-			"reason", reason,
-			"host", host,
-			"err", err,
-		)
-		return
+		attrs = append(attrs, "err", err)
 	}
-	s.logger.Warn("proxy baglanti uyarisi",
-		"reason", reason,
-		"host", host,
-	)
+	attrs = append(attrs, extra...)
+	s.logger.Warn("proxy baglanti uyarisi", attrs...)
 }
 
 // SetStrategy atomically updates the active DPI desync strategy for new connections.
@@ -291,7 +344,7 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, s.handshakeTimeout)
-	remote, err := dialTarget(dialCtx, s.resolver, host, port, s.handshakeTimeout, s.customDial)
+	remote, err := dialTargetAttempt(dialCtx, s.resolver, host, port, s.handshakeTimeout, 0, s.customDial)
 	cancel()
 	if err != nil {
 		s.totalErrors.Add(1)
@@ -304,7 +357,12 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 		_ = writeAll(conn, []byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		return
 	}
-	defer remote.Close()
+	remoteClosed := false
+	defer func() {
+		if !remoteClosed && remote != nil {
+			_ = remote.Close()
+		}
+	}()
 
 	if err := writeAll(conn, []byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		s.totalErrors.Add(1)
@@ -325,17 +383,73 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 
 		if len(initial) > 0 {
 			if isClientHello {
-				if err := WriteClientHello(remote, initial, s.Strategy()); err != nil {
-					s.totalErrors.Add(1)
-					s.logRateLimitedWarn("tls_write", host, err)
+				activeSpec := s.Strategy()
+				writeErr := WriteClientHello(remote, initial, activeSpec)
+
+				var (
+					peekBuf [4096]byte
+					peekN   int
+					peekErr error
+				)
+				if writeErr == nil {
+					_ = remote.SetReadDeadline(time.Now().Add(s.earlyReadTimeout))
+					peekN, peekErr = remote.Read(peekBuf[:])
+					_ = remote.SetReadDeadline(time.Time{})
+				}
+
+				if writeErr == nil && peekN > 0 {
+					// Happy path: upstream responded immediately with zero escalation latency.
+					if err := writeAll(conn, peekBuf[:peekN]); err != nil {
+						s.totalErrors.Add(1)
+						s.logRateLimitedWarn("tls_write_client", host, err)
+						return
+					}
+					if err := Relay(conn, remote); err != nil {
+						s.totalErrors.Add(1)
+						s.logRateLimitedWarn("tls_relay", host, err)
+					}
 					return
 				}
-			} else {
-				if err := writeAll(remote, initial); err != nil {
+
+				// Upstream closed / RST / timed out before sending any bytes to client.
+				cause := writeErr
+				causeStage := "tls_write"
+				if cause == nil {
+					cause = peekErr
+					causeStage = "tls_early_rst"
+					if cause == nil {
+						cause = io.EOF
+					}
+				}
+				_ = remote.Close()
+				remoteClosed = true
+
+				escalatedConn, firstResp, handled := s.escalateClientHello(ctx, host, port, initial, activeSpec, cause)
+				if !handled {
 					s.totalErrors.Add(1)
-					s.logRateLimitedWarn("tls_write", host, err)
+					if !s.isEscalationEnabled() {
+						s.logRateLimitedWarn(causeStage, host, cause)
+					}
 					return
 				}
+				defer escalatedConn.Close()
+
+				if err := writeAll(conn, firstResp); err != nil {
+					s.totalErrors.Add(1)
+					s.logRateLimitedWarn("tls_write_client", host, err)
+					return
+				}
+				if err := Relay(conn, escalatedConn); err != nil {
+					s.totalErrors.Add(1)
+					s.logRateLimitedWarn("tls_relay", host, err)
+				}
+				return
+			}
+
+			if err := writeAll(remote, initial); err != nil {
+				s.totalErrors.Add(1)
+				s.logRateLimitedWarn("tls_write", host, err)
+				return
 			}
 		}
 	}
@@ -343,6 +457,137 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	if err := Relay(conn, remote); err != nil && isDiscord {
 		s.totalErrors.Add(1)
 		s.logRateLimitedWarn("tls_relay", host, err)
+	}
+}
+
+func (s *Server) isEscalationEnabled() bool {
+	s.escMu.RLock()
+	enabled := s.escEnabled && len(s.escLadder) > 0
+	s.escMu.RUnlock()
+	return enabled
+}
+
+func (s *Server) escalateClientHello(
+	ctx context.Context,
+	host, port string,
+	clientHello []byte,
+	failedSpec StrategySpec,
+	initialErr error,
+) (net.Conn, []byte, bool) {
+	s.escMu.RLock()
+	enabled := s.escEnabled
+	ladder := s.escLadder
+	onEscalate := s.onEscalate
+	s.escMu.RUnlock()
+
+	if !enabled || len(ladder) == 0 {
+		return nil, nil, false
+	}
+
+	startIdx := 0
+	for i, sp := range ladder {
+		if sp.Name == failedSpec.Name {
+			startIdx = i + 1
+			break
+		}
+	}
+	if startIdx >= len(ladder) {
+		s.logRateLimitedWarn("tls_early_rst", host, initialErr, "tried_strategies", failedSpec.Name)
+		return nil, nil, false
+	}
+
+	candidates := ladder[startIdx:]
+	if len(candidates) > s.maxEscalations {
+		candidates = candidates[:s.maxEscalations]
+	}
+
+	deadline := time.Now().Add(s.escalationBudget)
+	tried := make([]string, 0, 1+len(candidates))
+	tried = append(tried, failedSpec.Name)
+	lastErr := initialErr
+	var peekBuf [4096]byte
+
+	for i, cand := range candidates {
+		remaining := time.Until(deadline)
+		if ctx.Err() != nil || remaining <= 0 {
+			break
+		}
+
+		attempt := i + 1
+		tried = append(tried, cand.Name)
+
+		perTimeout := min(s.handshakeTimeout, remaining)
+		dialCtx, cancel := context.WithTimeout(ctx, perTimeout)
+		candConn, dialErr := dialTargetAttempt(dialCtx, s.resolver, host, port, perTimeout, attempt, s.customDial)
+		cancel()
+		if dialErr != nil {
+			lastErr = dialErr
+			continue
+		}
+
+		if wErr := WriteClientHello(candConn, clientHello, cand); wErr != nil {
+			_ = candConn.Close()
+			lastErr = wErr
+			continue
+		}
+
+		readWait := min(s.earlyReadTimeout, time.Until(deadline))
+		if readWait <= 0 {
+			_ = candConn.Close()
+			break
+		}
+		_ = candConn.SetReadDeadline(time.Now().Add(readWait))
+		rn, rErr := candConn.Read(peekBuf[:])
+		_ = candConn.SetReadDeadline(time.Time{})
+
+		if rn >= 2 && peekBuf[0] == TLSRecordHandshake && peekBuf[1] == 0x03 {
+			s.promoteStrategy(host, failedSpec, cand, attempt, onEscalate)
+			resp := make([]byte, rn)
+			copy(resp, peekBuf[:rn])
+			return candConn, resp, true
+		}
+
+		_ = candConn.Close()
+		if rErr != nil {
+			lastErr = rErr
+		} else {
+			lastErr = fmt.Errorf("unexpected non-TLS response (%d bytes)", rn)
+		}
+	}
+
+	s.logRateLimitedWarn("tls_early_rst", host, lastErr, "tried_strategies", strings.Join(tried, ","))
+	return nil, nil, false
+}
+
+func (s *Server) promoteStrategy(
+	host string,
+	oldSpec, newSpec StrategySpec,
+	attempt int,
+	onEscalate func(host string, oldSpec, newSpec StrategySpec, attempt int),
+) {
+	s.escSeqMu.Lock()
+	cur := s.Strategy()
+	promoted := false
+	if cur.Name != newSpec.Name {
+		s.SetStrategy(newSpec)
+		promoted = true
+	}
+	s.escSeqMu.Unlock()
+
+	if !promoted {
+		return
+	}
+
+	if s.logger != nil {
+		s.logger.Info("calisma zamani strateji yukseltildi",
+			"host", host,
+			"old", oldSpec.Name,
+			"new", newSpec.Name,
+			"attempt", attempt,
+		)
+	}
+	if onEscalate != nil {
+		go onEscalate(host, oldSpec, newSpec, attempt)
 	}
 }
 
