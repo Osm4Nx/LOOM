@@ -31,6 +31,6 @@ go test -v -count=1 ./...
 ## Pull request kontrol listesi
 
 - Değişikliğiniz için ilgili birim testlerini eklediniz mi?
-- Türkçe Unicode kullanıcı yollarında (`CİHAN` vb.) `os.SameFile` / UTF-16 uyumu korunuyor mu?
+- Türkçe karakterli kullanıcı yollarında (UTF-16 / 8.3 kısa yol) `os.SameFile` uyumu korunuyor mu?
 - `go vet ./...` ve `go test -v -count=1 ./...` hata vermeden geçti mi?
 - Kişisel yol veya yerel log/config dosyaları (`config.json`, `loom.log`, `dist/`) eklenmedi mi?
