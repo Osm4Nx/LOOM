@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Generate icon and resource file
+        shell: pwsh
+        run: go run ./tools/genicon
+
+      - name: Run go vet
+        shell: pwsh
+        run: go vet ./...
+
+      - name: Run unit tests
+        shell: pwsh
+        run: go test -v -count=1 ./...
+
+      - name: Build binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/loom.exe ./cmd/loom
+          go build -trimpath -ldflags="-s -w" -o dist/loom-cli.exe ./cmd/loom

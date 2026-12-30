@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Extract version and generate resources
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag -replace '^[vV]', ''
+          echo "LOOM_VERSION=$ver" >> $env:GITHUB_ENV
+          go run ./tools/genicon -version $ver
+
+      - name: Run go vet and unit tests
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -v -count=1 ./...
+
+      - name: Build release binary and clean zip archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:LOOM_VERSION
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          go build -trimpath -ldflags="-H=windowsgui -s -w -X loom/internal/version.Version=$ver" -o dist/loom.exe ./cmd/loom
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $stage = Join-Path $env:RUNNER_TEMP "loom-release-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item dist/loom.exe (Join-Path $stage "loom.exe")
+          Copy-Item docs/BENI_OKU.txt (Join-Path $stage "BENI_OKU.txt")
+
+          $zipName = "Loom-v$ver.zip"
+          $zipPath = Join-Path (Resolve-Path "dist").Path $zipName
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          Remove-Item -Recurse -Force $stage
+
+          $exeHash = (Get-FileHash dist/loom.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = "$exeHash  loom.exe`n$zipHash  $zipName`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"), $sums, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = $env:LOOM_VERSION
+          gh release create "${{ github.ref_name }}" `
+            "dist/loom.exe" `
+            "dist/Loom-v$ver.zip" `
+            "dist/SHA256SUMS.txt" `
+            --title "Loom ${{ github.ref_name }}" `
+            --generate-notes

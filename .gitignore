@@ -1,0 +1,25 @@
+# Geçici referans klonları
+_references/
+
+# Derleme ve paketleme çıktıları
+dist/
+bin/
+/*.exe
+*.exe~
+*.dll
+*.test
+*.out
+coverage.out
+
+# Çalışma zamanı kalıntıları / kullanıcı ayarları
+*.log
+*.old
+*.tmp
+config.json
+
+# İşletim sistemi & IDE geçici dosyaları
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,55 @@
+name: Hata Bildirimi / Bug Report
+description: Loom ile Discord bağlantısı, güncelleme veya başlatma sırasında yaşadığınız bir sorunu bildirin.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Lütfen aşağıdaki bilgileri doldurun. Mümkünse hata penceresinden **"Evet"** diyerek veya `%APPDATA%\Loom\loom.log` dosyasını açarak log kaydını ekleyin.
+  - type: input
+    id: loom_version
+    attributes:
+      label: Loom Sürümü
+      placeholder: "Örn: v1.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: windows_version
+    attributes:
+      label: Windows Sürümü
+      options:
+        - Windows 11 Home / Pro
+        - Windows 10 Home / Pro
+        - Diğer
+    validations:
+      required: true
+  - type: input
+    id: isp
+    attributes:
+      label: İnternet Servis Sağlayıcısı (İSS)
+      placeholder: "Örn: Türk Telekom, Vodafone, TurkNet, Superonline, Kablonet"
+    validations:
+      required: true
+  - type: input
+    id: dns_setting
+    attributes:
+      label: Windows IPv4 DNS Ayarı
+      placeholder: "Örn: Otomatik / 1.1.1.1 / 8.8.8.8"
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: Sorunun Açıklaması
+      description: Discord açılırken tam olarak ne oluyor? (Sürekli yükleniyor, hata kutusu çıkıyor, RTC ses bağlanmıyor vb.)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: loom.log İçeriği
+      description: "`%APPDATA%\\Loom\\loom.log` dosyasındaki son satırları buraya yapıştırın (kişisel bilginiz varsa temizleyin)."
+      render: text
+    validations:
+      required: false

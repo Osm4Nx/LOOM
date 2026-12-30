@@ -1,0 +1,19 @@
+name: Özellik İsteği / Feature Request
+description: Loom için yeni bir özellik veya iyileştirme önerin.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Önerilen Özellik
+      description: Neyi eklemek veya iyileştirmek istiyorsunuz?
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Kullanım Senaryosu
+      description: Bu değişiklik hangi sorunu çözecek? (Not: Loom çekirdek sürücüsü, WinDivert ve yönetici izni kullanmaz.)
+    validations:
+      required: true

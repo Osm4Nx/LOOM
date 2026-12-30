@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to **Loom** are documented in this file.
+
+## [1.1.0] - 2026-12-30
+
+### Added
+- Centralized semantic versioning package (`internal/version`) injectable at build time via `-ldflags`.
+- Optional `-version` flag in `tools/genicon` for embedding matching Windows `RT_VERSION` metadata in CI releases.
+- Pure-stdlib GitHub Releases auto-updater (`internal/updater`) with:
+  - Non-blocking background version check (12-hour throttle, `config.json` persistence of `auto_update`, `last_update_check`, `skipped_version`).
+  - Strict HTTPS + trusted GitHub host validation (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), including redirect checks.
+  - Mandatory `SHA256SUMS.txt` verification before activating downloaded binaries.
+  - Atomic Windows `.exe` swap (`loom.exe.old`) that preserves active Discord sessions without interruption.
+  - CLI flags `--check-update`, `--update`, and `--no-update`.
+- Open-source GitHub repository files (`LICENSE`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, issue forms, and GitHub Actions CI/Release workflows).
+
+### Fixed
+- `Manager.persist` in `internal/strategy` now updates `config.json` atomically via `UpdateConfigAtomic`, preserving auto-updater preferences and check timestamps.
+
+## [1.0.5] - 2026-12-30
+
+### Added
+- Automatic post-update Discord recovery (`Update.exe` lifecycle monitoring and `app-1.0.xxxx` path change detection via `os.SameFile`) keeping the local proxy and active DPI strategy alive.
+- Loop protection (max 3 recoveries per session, 15s cooldown, 3m `Update.exe` safety timeout) while preserving normal user tray-exit termination.
+
+## [1.0.4] - 2026-12-20
+
+### Added
+- One-click Windows installer/uninstaller (`internal/installer`) using native Win32 COM (`IShellLinkW`) shortcuts, HKCU per-user Uninstall registration (zero UAC), and embedded icon extraction.
+- One-click `loom.log` opening via `explorer.exe /select` in GUI error dialogs.
+
+## [1.0.3] - 2026-12-20
+
+### Added
+- Full multi-resolution Windows `.ico` layers (`16`–`256` including `24` and `96` DPI scales) and `RT_VERSION` COFF resource generation in pure Go.
+- Shortcut icon binding to `%LOCALAPPDATA%\Loom\loom.ico` and shell icon cache refresh.
+
+## [1.0.2] - 2026-12-20
+
+### Fixed
+- Explicit `cmd.Dir` and visible window startup (`HideWindow: false`) for `Discord.exe`.
+- UTF-16 / `os.SameFile` path handling for Turkish Unicode usernames (`CİHAN`, etc.) and post-launch window visibility diagnostics.
+
+## [1.0.1] - 2026-12-20
+
+### Added
+- Staggered parallel racing DoH resolver across Cloudflare, Google, Quad9, and AdGuard bootstrap IPs.
+- Three additional pure user-space TLS fragmentation strategies (`tlsrec_1byte_sni_tcp`, `tlsrec_pos1_tcp_split`, `tlsrec_multi_small`) and per-layer failure classification.
+
+## [1.0.0] - 2026-12-20
+
+### Added
+- Initial pure-Go, zero-dependency, zero-driver, user-space Discord launcher (`internal/dns`, `internal/proxy`, `internal/strategy`, `internal/launcher`, `cmd/loom`) with Post-Quantum TLS `ClientHello` record parsing and `--check` diagnostics.

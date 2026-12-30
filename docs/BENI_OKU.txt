@@ -1,0 +1,102 @@
+﻿====================================================================
+LOOM (v1.1.0) - KULLANIM REHBERİ
+GitHub: https://github.com/Osm4Nx/loom
+====================================================================
+
+Loom Nedir ve Güvenli mi?
+-------------------------
+- Loom bir VPN değildir; internet hızınızı düşürmez ve trafiğinizi
+  başka bir sunucuya yönlendirmez.
+- Sürücü (WinDivert vb.) veya Windows Hizmeti kurmaz, yönetici (Admin)
+  yetkisi istemez.
+- Windows'un genel ağ ayarlarına (sistem proxy veya DNS) ve oyun
+  süreçlerinize kesinlikle dokunmaz; oyunlarda anti-cheat ban riski
+  oluşturmaz.
+- Yalnızca Discord'u başlatır. Discord tamamen kapatıldığında Loom da
+  6-10 saniye içinde kendiliğinden kapanır ve arka planda çalışmaz.
+
+
+1. Adım - Klasöre Çıkarma ve Tek Tık Kurulum
+--------------------------------------------
+- Dosyaları .zip arşivinin içinden doğrudan çalıştırmayın!
+- Arşivdeki dosyaları masaüstüne veya İndirilenler içindeki bir klasöre
+  çıkarıp "loom.exe" dosyasına çift tıklayın.
+- İlk açılışta Loom size tek tık kurulum sorusu sorar:
+  * "Evet" derseniz Loom kalıcı klasöre (%LOCALAPPDATA%\Loom) kurulur,
+    masaüstünüze ve Başlat Menüsü'ne temiz "Loom" kısayolu eklenir
+    ve Discord otomatik başlatılır. (Yeni sürüm indirdiğinizde de aynı
+    şekilde tek tıkla günceller.)
+  * "Hayır" derseniz kurulum yapmadan o seferlik taşınabilir çalışır.
+
+
+2. Adım - Windows Güvenlik Uyarıları (Önemli)
+---------------------------------------------
+A) Mavi "Windows bilgisayarınızı korudu" (SmartScreen) uyarısı çıkarsa:
+   Loom açık kaynaklı ve ticari dijital imza sertifikası olmadan
+   derlendiği için Windows bu uyarıyı gösterebilir.
+   -> Pencerede "Ek bilgi" bağlantısına, ardından "Yine de çalıştır"
+      düğmesine tıklayın.
+
+B) "Uygulama Denetimi ilkesi bu dosyayı engelledi" hatası çıkarsa
+   (Windows 11 Akıllı Uygulama Denetimi):
+   -> Başlat -> Windows Güvenliği -> Uygulama ve tarayıcı denetimi
+      -> Akıllı Uygulama Denetimi ayarları yoluna gidip ayarı
+      "Kapalı" yapın ve bilgisayarınızı yeniden başlatın.
+   * Önemli Not: Bu ayar kapatıldığında normal Windows Defender
+     antivirüs koruması çalışmaya devam eder; ancak Windows 11'de
+     Akıllı Uygulama Denetimi kapatıldıktan sonra Windows sıfırlanmadan
+     tekrar açılamaz.
+
+
+3. Adım - Günlük Kullanım ve Otomatik Güncelleme
+------------------------------------------------
+- Kurulumdan sonra masaüstündeki veya Başlat Menüsü'ndeki "Loom"
+  kısayoluna çift tıklayın. (Siyah bir konsol penceresi açılmaz; bu
+  normaldir.)
+- İlk açılışta internet sağlayıcınıza en uygun bağlantı yöntemini
+  otomatik bulması 5-10 saniye sürebilir. Seçilen yöntem kaydedildiği
+  için sonraki açılışlar çok daha hızlı gerçekleşir.
+- Eğer arka planda (veya sağ alt sistem tepsisinde) halihazırda açık
+  bir Discord varsa, Loom onu otomatik kapatıp güvenli bağlantı
+  parametresiyle yeniden başlatır.
+- Discord'u her zaman doğrudan Discord kısayolu yerine "Loom"
+  kısayolu üzerinden açın.
+- Otomatik Güncelleme: Discord açıldıktan sonra Loom arka planda en fazla
+  12 saatte bir GitHub Releases (https://github.com/Osm4Nx/loom)
+  üzerinden yeni sürüm kontrolü yapar. Yeni sürüm varsa sizden onay
+  ister; onaylarsanız SHA256 doğrulaması yaparak güvenli biçimde
+  güncellenir ve açık Discord oturumunuzu kesmez.
+
+
+4. Adım - Discord Güncellemesi Gelirse
+--------------------------------------
+- Loom, Discord çalışırken arka planda Update.exe çalıştığını veya
+  yeni bir Discord sürümüne (app-1.0.xxxx) geçildiğini otomatik olarak
+  algılar; mevcut güvenli proxy'yi kapatmadan yeni sürümü parametreleriyle
+  kendiliğinden yeniden başlatır.
+- Yine de nadiren yükleme ekranında takılı kaldığını görürseniz, sağ alt
+  sistem tepsisindeki Discord simgesine sağ tıklayıp "Quit Discord /
+  Çıkış" diyerek kapatıp tekrar "Loom" kısayoluna tıklayabilirsiniz.
+
+
+5. Adım - Hata Durumunda Tek Tıkla Log Açma ve Kaldırma
+-------------------------------------------------------
+- Bağlantı veya başlatma sırasında bir hata olursa ekrana çıkan
+  pencerede "Evet" seçeneğine tıklayarak hata kaydını (%APPDATA%\Loom\loom.log)
+  doğrudan Windows Gezgini'nde seçili olarak açabilirsiniz; bu dosyayı
+  paylaşarak veya GitHub Issues üzerinden hızlıca destek alabilirsiniz.
+- Sesli sohbet (RTC bağlanıyor) aşamasında takılırsanız, Windows ağ
+  ayarlarınızdan IPv4 DNS adresinizi Cloudflare (1.1.1.1 ve 1.0.0.1)
+  olarak ayarlamanız önerilir.
+- Vodafone Türkiye kullanıcıları için önemli not: Vodafone hatlarında
+  Cloudflare (1.1.1.1) engellenebildiği veya yavaşlatılabildiği için
+  Windows IPv4 DNS adresinizi Google DNS (8.8.8.8 ve 8.8.4.4)
+  yapmanız önerilir. (Loom içinde paralel DoH yarışı bu durumu
+  otomatik aşar; bu ayar özellikle sesli sohbet RTC içindir.)
+- Superonline gibi bazı katı hatlarda sürücüsüz kullanıcı alanı
+  yöntemleri yeterli olmayabilir; böyle bir durumda Loom hata
+  penceresi gösterecektir.
+- Kaldırmak için Başlat Menüsü'ndeki "Loom -> Loom Kaldır" kısayolunu
+  veya Windows "Ayarlar -> Uygulamalar -> Yüklü Uygulamalar -> Loom -> Kaldır"
+  seçeneğini kullanabilirsiniz; tüm kısayolları ve ayar dosyalarını
+  temizler.
