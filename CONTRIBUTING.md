@@ -1,16 +1,18 @@
-# Loom'a Katkıda Bulunma Rehberi
+# Loom'a katkıda bulunma
 
-Katkılarınız için teşekkürler! Lütfen PR göndermeden önce projenin temel mimari kurallarını ve yerel doğrulama adımlarını inceleyin.
+PR açmadan önce aşağıdaki mimari kurallara ve yerel test adımlarına göz atın.
 
-## Temel Proje Kuralları (Değiştirilemez)
+## Mimari kurallar
 
-1. **Sıfır Çekirdek Sürücüsü / Sıfır Admin (UAC):** WinDivert, WFP sürücüsü, TUN/TAP, Windows Servisi veya UAC yükseltmesi eklenemez.
-2. **Sıfır Harici Go Bağımlılığı:** `go.mod` yalnızca Go standart kütüphanesini kullanır. Üçüncü parti paket eklemeyin.
-3. **Sistem Ağına Dokunulmaz:** Sistem proxy (Registry/WinINET) ve sistem DNS ayarları değiştirilemez.
-4. **Anti-Cheat ve Oyun İzolasyonu:** `ReadProcessMemory` / `PROCESS_VM_READ` kullanılamaz; oyun süreçlerine veya genel trafiğe müdahale edilemez.
-5. **Discord Kararlılığı:** İlk TLS `ClientHello` parçalama sonrası saf `io.Copy` + TCP Keep-Alive tüneline geçilir; uzun ömürlü WebSocket bağlantılarını koparacak kısa idle timeout konulamaz.
+Bu kurallar projenin temel sınırlarıdır ve PR'larda esnetilmez:
 
-## Yerel Geliştirme ve Test
+1. Çekirdek sürücüsü ve yönetici (UAC) yetkisi eklenemez. WinDivert, WFP sürücüsü, TUN/TAP, Windows hizmeti veya UAC yükseltmesi kullanılmaz.
+2. Harici Go bağımlılığı eklenemez. `go.mod` yalnızca Go standart kütüphanesini kullanır.
+3. Sistem proxy (Registry/WinINET) ve sistem DNS ayarları değiştirilemez.
+4. `ReadProcessMemory` ve `PROCESS_VM_READ` kullanılamaz; oyun süreçlerine veya genel sistem trafiğine müdahale edilemez.
+5. İlk TLS `ClientHello` parçalamasından sonra bağlantı saf `io.Copy` ve TCP Keep-Alive tüneline geçer; uzun ömürlü WebSocket bağlantılarını koparacak kısa idle timeout eklenemez.
+
+## Yerel geliştirme ve test
 
 Gereksinimler: Windows 10/11 (x64) ve Go 1.27+.
 
@@ -26,9 +28,9 @@ go test -v -count=1 ./...
 .\build.ps1
 ```
 
-## Pull Request Kontrol Listesi
+## Pull request kontrol listesi
 
-- Kod değişikliğiniz ilgili birim testleriyle kapsandı mı?
-- Türkçe Unicode kullanıcı yolu (`CİHAN` vb.) senaryolarında `os.SameFile` / UTF-16 uyumu korundu mu?
-- `go vet ./...` ve `go test -v -count=1 ./...` tamamen yeşil geçti mi?
-- Kişisel yol veya yerel log/config dosyası (`config.json`, `loom.log`, `dist/`) eklenmediğinden emin oldunuz mu?
+- Değişikliğiniz için ilgili birim testlerini eklediniz mi?
+- Türkçe Unicode kullanıcı yollarında (`CİHAN` vb.) `os.SameFile` / UTF-16 uyumu korunuyor mu?
+- `go vet ./...` ve `go test -v -count=1 ./...` hata vermeden geçti mi?
+- Kişisel yol veya yerel log/config dosyaları (`config.json`, `loom.log`, `dist/`) eklenmedi mi?
