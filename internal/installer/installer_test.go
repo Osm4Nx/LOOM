@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -78,13 +79,43 @@ func TestCreateAndReadShortcutTurkishUnicode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadShortcutTarget error: %v", err)
 	}
-	if gotTarget != targetExe {
-		t.Fatalf("target = %q, want %q", gotTarget, targetExe)
-	}
+	assertSamePath(t, "target", gotTarget, targetExe)
+	assertSamePath(t, "workingDir", filepath.Dir(gotTarget), base)
 	if gotArgs != "--uninstall" {
 		t.Fatalf("args = %q, want --uninstall", gotArgs)
 	}
-	if gotIcon != iconFile {
-		t.Fatalf("icon = %q, want %q", gotIcon, iconFile)
+
+	gotIconPath := gotIcon
+	if idx := strings.LastIndex(gotIconPath, ","); idx >= 0 {
+		gotIconPath = gotIconPath[:idx]
 	}
+	assertSamePath(t, "icon", gotIconPath, iconFile)
+
+	if !strings.Contains(gotTarget, "CİHAN_ŞĞÜÖÇ") {
+		t.Fatalf("expected Turkish Unicode folder in target path %q", gotTarget)
+	}
+	if !strings.Contains(gotIconPath, "CİHAN_ŞĞÜÖÇ") {
+		t.Fatalf("expected Turkish Unicode folder in icon path %q", gotIconPath)
+	}
+}
+
+func assertSamePath(t *testing.T, label, got, want string) {
+	t.Helper()
+
+	fiGot, errGot := os.Stat(got)
+	fiWant, errWant := os.Stat(want)
+	if errGot == nil && errWant == nil {
+		if !os.SameFile(fiGot, fiWant) {
+			t.Fatalf("%s path mismatch: got %q, want %q", label, got, want)
+		}
+		return
+	}
+
+	canonGot, errCanonGot := filepath.EvalSymlinks(got)
+	canonWant, errCanonWant := filepath.EvalSymlinks(want)
+	if errCanonGot == nil && errCanonWant == nil && strings.EqualFold(filepath.Clean(canonGot), filepath.Clean(canonWant)) {
+		return
+	}
+
+	t.Fatalf("%s = %q (stat=%v), want %q (stat=%v)", label, got, errGot, want, errWant)
 }
