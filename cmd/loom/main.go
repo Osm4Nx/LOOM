@@ -117,6 +117,8 @@ func runUninstall(yes bool) int {
 		}
 	}
 
+	_ = launcher.RestoreUpdateBridge(nil)
+
 	if _, err := installer.Uninstall(nil); err != nil {
 		fmt.Fprintf(os.Stderr, "[HATA] Kaldirma basarisiz: %v\n", err)
 		if !yes {
@@ -144,7 +146,18 @@ func runLauncher(
 	noUpdate bool,
 ) int {
 	if !portable {
-		status, _, statusErr := installer.CheckInstallStatus()
+		status, installedExe, statusErr := installer.CheckInstallStatus()
+		if statusErr == nil && status == installer.StatusInstalledNewer {
+			logger.Info("kurulu Loom surumu daha yeni veya ayni; kurulu konumdan baslatiliyor", "exe", installedExe)
+			forwardArgs := buildForwardArgs(debug, noRestart, noUpdate)
+			closeLog()
+			if err := installer.LaunchInstalled(installedExe, forwardArgs...); err != nil {
+				launcher.ShowErrorWithLogOption("Loom - Başlatma Hatası",
+					fmt.Sprintf("Kurulu Loom başlatılamadı:\n%v", err), logPath)
+				return 1
+			}
+			return 0
+		}
 		if statusErr == nil && (status == installer.StatusNotInstalled || status == installer.StatusUpdateAvailable) {
 			var prompt string
 			if status == installer.StatusNotInstalled {
@@ -169,16 +182,7 @@ func runLauncher(
 					return 1
 				}
 				logger.Info("kurulum tamamlandi, kurulu konumdan baslatiliyor", "exe", installedExe)
-				var forwardArgs []string
-				if debug {
-					forwardArgs = append(forwardArgs, "--debug")
-				}
-				if noRestart {
-					forwardArgs = append(forwardArgs, "--no-restart")
-				}
-				if noUpdate {
-					forwardArgs = append(forwardArgs, "--no-update")
-				}
+				forwardArgs := buildForwardArgs(debug, noRestart, noUpdate)
 				closeLog()
 				if err := installer.LaunchInstalled(installedExe, forwardArgs...); err != nil {
 					launcher.ShowErrorWithLogOption("Loom - Başlatma Hatası",
@@ -202,6 +206,10 @@ func runLauncher(
 		return 0
 	} else {
 		defer func() { _ = lock.Release() }()
+	}
+
+	if restoreErr := launcher.RestoreUpdateBridge(logger); restoreErr != nil {
+		logger.Warn("onceki guncelleme koprusu ayari geri yuklenirken uyari", "err", restoreErr)
 	}
 
 	discordDir, err := launcher.DefaultDiscordDir()
@@ -247,7 +255,23 @@ func runLauncher(
 		"strategy", selected.Strategy.Name,
 		"doh", resolver.ActiveProvider(),
 		"latency_ms", selected.Latency.Milliseconds(),
+		"tls12_blocked", selected.TLS12Blocked,
 	)
+
+	if selected.TLS12Blocked {
+		bridge := proxy.NewUpdateBridge(resolver, pxy.Strategy, proxy.WithBridgeLogger(logger))
+		bridgeURL, bridgeErr := bridge.Start(ctx)
+		if bridgeErr != nil {
+			logger.Warn("yerel TLS 1.3 guncelleme koprusu baslatilamadi", "err", bridgeErr)
+		} else {
+			defer func() { _ = bridge.Close() }()
+			if applyErr := launcher.ApplyUpdateBridge(bridgeURL, logger); applyErr != nil {
+				logger.Warn("Discord settings.json kopru ayari uygulanamadi", "err", applyErr)
+			} else {
+				defer func() { _ = launcher.RestoreUpdateBridge(logger) }()
+			}
+		}
+	}
 
 	pxy.EnableEscalation(mgr.Strategies(), func(host string, oldSpec, newSpec proxy.StrategySpec, attempt int) {
 		if pxy.Strategy().Name != newSpec.Name {
@@ -332,6 +356,9 @@ func runCheck(ctx context.Context, logger *slog.Logger, logPath string) int {
 	}
 
 	fmt.Printf("Aktif Strateji : %s (probe: %d ms)\n", selected.Strategy.Name, selected.Latency.Milliseconds())
+	if selected.TLS12Blocked {
+		fmt.Println("TLS 1.2 Durumu : DPI engelli (yerel TLS 1.3 güncelleme köprüsü kullanılacak)")
+	}
 	fmt.Printf("DoH Sağlayıcı  : %s\n", resolver.ActiveProvider())
 	fmt.Printf("Yerel Proxy    : http://%s\n", proxyAddr)
 	if cfgPath != "" {
@@ -345,6 +372,11 @@ func runCheck(ctx context.Context, logger *slog.Logger, logPath string) int {
 	for _, target := range checkTargets {
 		status, latency, probeErr := probeEndpoint(ctx, proxyURL, target.url, target.tls12)
 		if probeErr != nil {
+			if target.tls12 {
+				logger.Warn("uc noktasi TLS 1.2 engelli, yerel kopru ile asilacak", "target", target.label, "url", target.url, "err", probeErr)
+				fmt.Printf("  [WARN] %-38s | %4d ms | (yerel TLS 1.3 guncelleme koprusu ile asilacak) hata: %v\n", target.label, latency.Milliseconds(), probeErr)
+				continue
+			}
 			allOK = false
 			logger.Error("uc noktasi testi basarisiz", "target", target.label, "url", target.url, "tls12", target.tls12, "err", probeErr)
 			fmt.Printf("  [FAIL] %-38s | %4d ms | hata: %v\n", target.label, latency.Milliseconds(), probeErr)
@@ -358,6 +390,20 @@ func runCheck(ctx context.Context, logger *slog.Logger, logPath string) int {
 		return 1
 	}
 	return 0
+}
+
+func buildForwardArgs(debug, noRestart, noUpdate bool) []string {
+	var args []string
+	if debug {
+		args = append(args, "--debug")
+	}
+	if noRestart {
+		args = append(args, "--no-restart")
+	}
+	if noUpdate {
+		args = append(args, "--no-update")
+	}
+	return args
 }
 
 func probeEndpoint(ctx context.Context, proxyURL *url.URL, endpoint string, forceTLS12 bool) (int, time.Duration, error) {

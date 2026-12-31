@@ -779,6 +779,9 @@ func TestManagerTLS12ProbeRejects1400ByteRSTAndSelectsTCPSplit2(t *testing.T) {
 	if res.Strategy.Name != "tcp_split2_tlsrec_sni" {
 		t.Fatalf("selected %q, want tcp_split2_tlsrec_sni", res.Strategy.Name)
 	}
+	if res.TLS12Blocked {
+		t.Fatal("expected TLS12Blocked=false when tcp_split2_tlsrec_sni passes TLS 1.2")
+	}
 	if sawTLS13Pass.Load() < 1 {
 		t.Fatalf("expected TLS 1.3 probe to pass on tlsrec_sni_mid")
 	}
@@ -790,8 +793,8 @@ func TestManagerTLS12ProbeRejects1400ByteRSTAndSelectsTCPSplit2(t *testing.T) {
 	}
 
 	logs := logBuf.String()
-	if !strings.Contains(logs, "rejected=") || !strings.Contains(logs, "tlsrec_sni_mid:updates_tls12/") {
-		t.Fatalf("expected updates_tls12 rejection in summary log, got:\n%s", logs)
+	if !strings.Contains(logs, "updates_tls12") {
+		t.Fatalf("expected updates_tls12 diagnostic log, got:\n%s", logs)
 	}
 
 	cfg, err := LoadConfig(cfgPath)
@@ -800,5 +803,167 @@ func TestManagerTLS12ProbeRejects1400ByteRSTAndSelectsTCPSplit2(t *testing.T) {
 	}
 	if cfg.LastStrategy != "tcp_split2_tlsrec_sni" {
 		t.Fatalf("persisted LastStrategy = %q, want tcp_split2_tlsrec_sni", cfg.LastStrategy)
+	}
+}
+
+func TestManagerTLS12BlockedSelectsWorkingTLS13WithFlag(t *testing.T) {
+	cert, gwPool := generateCertForHosts(t, "discord.com", "updates.discord.com")
+	gwLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gwLn.Close()
+
+	gwSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v10/gateway" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"url":"wss://gateway.discord.gg"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("V"), 2048))
+		}),
+	}
+	go func() { _ = gwSrv.Serve(gwLn) }()
+	defer gwSrv.Close()
+	_, gwPort, _ := net.SplitHostPort(gwLn.Addr().String())
+
+	// Simulate Vodafone DPI: ALL strategies pass TLS 1.3, ALL strategies fail TLS 1.2 plaintext cert.
+	var sawTLS12RST atomic.Int32
+	dpiLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dpiLn.Close()
+
+	go func() {
+		for {
+			c, err := dpiLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(client net.Conn) {
+				defer client.Close()
+				up, err := net.DialTimeout("tcp", gwLn.Addr().String(), 2*time.Second)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(up, client)
+					if cw, ok := up.(interface{ CloseWrite() error }); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					buf := make([]byte, 4096)
+					var seen []byte
+					var total int
+					seenPlainCert := false
+					for {
+						n, rErr := up.Read(buf)
+						if n > 0 {
+							chunk := buf[:n]
+							if len(seen) < 8192 {
+								seen = append(seen, chunk...)
+								if bytes.Contains(seen, []byte("updates.discord.com")) {
+									seenPlainCert = true
+								}
+							}
+							if seenPlainCert && total+n >= 1400 {
+								rem := max(0, 1400-total)
+								if rem > 0 {
+									_, _ = client.Write(chunk[:rem])
+								}
+								sawTLS12RST.Add(1)
+								if tc, ok := client.(*net.TCPConn); ok {
+									_ = tc.SetLinger(0)
+								}
+								_ = client.Close()
+								_ = up.Close()
+								return
+							}
+							if _, wErr := client.Write(chunk); wErr != nil {
+								return
+							}
+							total += n
+						}
+						if rErr != nil {
+							if cw, ok := client.(interface{ CloseWrite() error }); ok {
+								_ = cw.CloseWrite()
+							}
+							return
+						}
+					}
+				}()
+				wg.Wait()
+			}(c)
+		}
+	}()
+
+	pxy := proxy.NewServer(
+		dns.NewResolver(),
+		DefaultStrategies()[0],
+		proxy.WithDialContext(func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(dctx, "tcp", dpiLn.Addr().String())
+		}),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxyAddr, err := pxy.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pxy.Close()
+
+	var logBuf syncLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr := NewManager(
+		nil,
+		pxy,
+		proxyAddr,
+		WithConfigPath(cfgPath),
+		WithLogger(logger),
+		WithProbeURL("https://discord.com:"+gwPort+"/api/v10/gateway"),
+		WithSecondaryProbeURL("https://updates.discord.com:"+gwPort+"/"),
+		WithTLSConfig(&tls.Config{RootCAs: gwPool, MinVersion: tls.VersionTLS12}),
+	)
+
+	res, err := mgr.Select(ctx)
+	if err != nil {
+		t.Fatalf("expected TLS 1.3 fallback success when TLS 1.2 is blocked, got err: %v", err)
+	}
+	if !res.TLS12Blocked {
+		t.Fatal("expected TLS12Blocked=true")
+	}
+	if res.Strategy.Name != "tlsrec_sni_mid" && res.Strategy.Name != "tcp_split2_tlsrec_sni" {
+		t.Fatalf("unexpected selected strategy %q (expected one of first 2 TLS 1.3 candidates)", res.Strategy.Name)
+	}
+	if sawTLS12RST.Load() != 2 {
+		t.Fatalf("expected exactly 2 TLS 1.2 capability probes before stopping, got %d", sawTLS12RST.Load())
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "TLS 1.2 sunucu sertifikasi DPI engeli tespit edildi, yerel TLS 1.3 guncelleme koprusu etkinlestirilecek") {
+		t.Fatalf("expected TLS 1.2 bridge activation log, got:\n%s", logs)
+	}
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LastStrategy != res.Strategy.Name {
+		t.Fatalf("persisted LastStrategy = %q, want %q", cfg.LastStrategy, res.Strategy.Name)
 	}
 }

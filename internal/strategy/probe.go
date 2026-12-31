@@ -37,13 +37,14 @@ var (
 
 // ProbeResult captures the outcome of testing a single strategy against Discord's endpoints.
 type ProbeResult struct {
-	Strategy   proxy.StrategySpec
-	Latency    time.Duration
-	StatusCode int
-	GatewayURL string
-	Stage      string
-	Reason     string
-	Err        error
+	Strategy     proxy.StrategySpec
+	Latency      time.Duration
+	StatusCode   int
+	GatewayURL   string
+	Stage        string
+	Reason       string
+	TLS12Blocked bool
+	Err          error
 }
 
 // WarmUpResult summarizes the pre-probe DNS warm-up.
@@ -373,7 +374,6 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 			stage  string
 			tlsCfg *tls.Config
 		}{
-			{stage: "updates_tls12", tlsCfg: buildTLS12ProbeTLSConfig(m.tlsConfig)},
 			{stage: "updates_classic", tlsCfg: buildClassicProbeTLSConfig(m.tlsConfig)},
 			{stage: "updates_pq", tlsCfg: buildPQProbeTLSConfig(m.tlsConfig)},
 		}
@@ -395,6 +395,20 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 				return res
 			}
 		}
+
+		tls13Latency := m.clock().Sub(start)
+		if _, tls12Err := m.probeSecondary(ctx, proxyURL, "updates_tls12", buildTLS12ProbeTLSConfig(m.tlsConfig)); tls12Err != nil {
+			res.TLS12Blocked = true
+			m.logger.Info("ikincil TLS 1.2 yetenek testi basarisiz",
+				"strategy", spec.Name,
+				"stage", "updates_tls12",
+				"target", m.secondaryProbeURL,
+				"err", tls12Err,
+			)
+		}
+		res.GatewayURL = payload.URL
+		res.Latency = tls13Latency
+		return res
 	}
 
 	res.GatewayURL = payload.URL
@@ -500,17 +514,68 @@ func (m *Manager) Select(ctx context.Context) (ProbeResult, error) {
 	var rejected []string
 	testedCached := ""
 
+	finishWinner := func(winner ProbeResult) ProbeResult {
+		if m.server != nil {
+			m.server.SetStrategy(winner.Strategy)
+		}
+		_ = m.persist(winner.Strategy.Name)
+		if winner.TLS12Blocked {
+			m.logger.Info("TLS 1.2 sunucu sertifikasi DPI engeli tespit edildi, yerel TLS 1.3 guncelleme koprusu etkinlestirilecek",
+				"strategy", winner.Strategy.Name,
+			)
+		}
+		if len(rejected) > 0 {
+			m.logger.Info("strateji probu ozeti",
+				"selected", winner.Strategy.Name,
+				"rejected", strings.Join(rejected, ","),
+			)
+		}
+		return winner
+	}
+
+	handleTLS13Pass := func(res ProbeResult) (ProbeResult, bool) {
+		if !res.TLS12Blocked {
+			return finishWinner(res), true
+		}
+
+		best := res
+		altName := "tcp_split2_tlsrec_sni"
+		if res.Strategy.Name == "tcp_split2_tlsrec_sni" {
+			if testedCached == "tcp_split2_tlsrec_sni" {
+				altName = "tlsrec_sni_mid"
+			} else {
+				altName = ""
+			}
+		}
+		if altName != "" && altName != testedCached && altName != res.Strategy.Name {
+			if altSpec, ok := FindByName(altName, m.strategies); ok && ctx.Err() == nil {
+				res2 := m.Probe(ctx, altSpec)
+				if res2.Err == nil {
+					if !res2.TLS12Blocked {
+						return finishWinner(res2), true
+					}
+					if res2.Latency < best.Latency {
+						best = res2
+					}
+				} else {
+					rejected = append(rejected, formatRejected(altSpec.Name, res2))
+					errs = append(errs, fmt.Errorf("%s (%s): %w", altSpec.Name, res2.Reason, res2.Err))
+				}
+			}
+		}
+
+		return finishWinner(best), true
+	}
+
 	if m.configPath != "" {
 		if cfg, err := LoadConfig(m.configPath); err == nil && cfg.LastStrategy != "" {
 			if spec, ok := FindByName(cfg.LastStrategy, m.strategies); ok {
 				testedCached = spec.Name
 				res := m.Probe(ctx, spec)
 				if res.Err == nil {
-					if m.server != nil {
-						m.server.SetStrategy(spec)
+					if winner, done := handleTLS13Pass(res); done {
+						return winner, nil
 					}
-					_ = m.persist(spec.Name)
-					return res, nil
 				}
 				rejected = append(rejected, formatRejected(spec.Name, res))
 				errs = append(errs, fmt.Errorf("%s (cached, %s): %w", spec.Name, res.Reason, res.Err))
@@ -527,17 +592,9 @@ func (m *Manager) Select(ctx context.Context) (ProbeResult, error) {
 		}
 		res := m.Probe(ctx, spec)
 		if res.Err == nil {
-			if m.server != nil {
-				m.server.SetStrategy(spec)
+			if winner, done := handleTLS13Pass(res); done {
+				return winner, nil
 			}
-			_ = m.persist(spec.Name)
-			if len(rejected) > 0 {
-				m.logger.Info("strateji probu ozeti",
-					"selected", spec.Name,
-					"rejected", strings.Join(rejected, ","),
-				)
-			}
-			return res, nil
 		}
 		rejected = append(rejected, formatRejected(spec.Name, res))
 		errs = append(errs, fmt.Errorf("%s (%s): %w", spec.Name, res.Reason, res.Err))

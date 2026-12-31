@@ -2,6 +2,14 @@
 
 All notable changes to **Loom** are documented in this file.
 
+## [1.1.5] - 2026-12-31
+
+### Added
+- Non-blocking TLS 1.2 capability detection (`ProbeResult.TLS12Blocked`) in `internal/strategy/probe.go`: strategies passing TLS 1.3 (`discord.com/api/v10/gateway`, `updates_classic`, `updates_pq`) are no longer discarded when ISP DPI resets TLS 1.2 plaintext server certificates (`updates_tls12`); `--check` reports TLS 1.2 blockages as `[WARN]` instead of failing when TLS 1.3 succeeds.
+- Local loopback-only TLS 1.3 update bridge (`internal/proxy/update_bridge.go`): strictly allowlisted (`updates.discord.com`, `dl.discordapp.net`, `stable.dl2.discordapp.net`, `ptb.dl2.discordapp.net`, `canary.dl2.discordapp.net`, `discord.com`), enforces `MinVersion: tls.VersionTLS13` + full certificate validation (`InsecureSkipVerify: false`) via Loom's DoH + DPI desync strategy, rewrites JSON/text manifest URLs and `3xx` `Location` headers, and streams binaries untouched.
+- Crash-safe, reversible Discord `settings.json` management (`internal/launcher/settings_bridge.go`): backs up prior values to `%LOCALAPPDATA%\Loom\discord_settings_backup.json`, preserves user settings and non-Loom custom `NEW_UPDATE_ENDPOINT` values, and restores clean state on startup recovery, exit, `SIGINT`/`SIGTERM`, and `--uninstall`.
+- Downgrade protection (`internal/installer/version_windows.go`): reads installed PE `VS_FIXEDFILEINFO` (falling back to HKCU Uninstall `DisplayVersion`) so older `loom.exe` binaries launch the newer installed version instead of overwriting it.
+
 ## [1.1.4] - 2026-12-31
 
 ### Added

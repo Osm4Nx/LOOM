@@ -99,6 +99,45 @@ func TestCreateAndReadShortcutTurkishUnicode(t *testing.T) {
 	}
 }
 
+func TestCompareVersionsAndDowngradeProtection(t *testing.T) {
+	if CompareVersions("1.1.5.0", "1.1.5") != 0 {
+		t.Fatal("expected 1.1.5.0 == 1.1.5")
+	}
+	if CompareVersions("1.1.5", "1.1.2") <= 0 {
+		t.Fatal("expected 1.1.5 > 1.1.2")
+	}
+	if CompareVersions("1.1.2", "1.1.5") >= 0 {
+		t.Fatal("expected 1.1.2 < 1.1.5")
+	}
+
+	if got := classifyInstallStatus("1.1.2", "1.1.5.0", false); got != StatusInstalledNewer {
+		t.Fatalf("older binary vs newer install: got %v, want StatusInstalledNewer", got)
+	}
+	if got := classifyInstallStatus("1.1.5", "1.1.5.0", false); got != StatusInstalledNewer {
+		t.Fatalf("same version different build: got %v, want StatusInstalledNewer", got)
+	}
+	if got := classifyInstallStatus("1.1.5", "1.1.4.0", false); got != StatusUpdateAvailable {
+		t.Fatalf("newer binary vs older install: got %v, want StatusUpdateAvailable", got)
+	}
+	if got := classifyInstallStatus("1.1.5", "1.1.5.0", true); got != StatusAlreadyUpToDate {
+		t.Fatalf("identical hash: got %v, want StatusAlreadyUpToDate", got)
+	}
+
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot != "" {
+		cmdExe := filepath.Join(sysRoot, "System32", "cmd.exe")
+		if _, err := os.Stat(cmdExe); err == nil {
+			ver, err := ReadPEFileVersion(cmdExe)
+			if err != nil {
+				t.Fatalf("ReadPEFileVersion(%s) error: %v", cmdExe, err)
+			}
+			if ver == "" || CompareVersions(ver, "0.0.0.0") <= 0 {
+				t.Fatalf("unexpected cmd.exe PE version %q", ver)
+			}
+		}
+	}
+}
+
 func assertSamePath(t *testing.T, label, got, want string) {
 	t.Helper()
 

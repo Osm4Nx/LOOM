@@ -26,6 +26,7 @@ const (
 	StatusNotInstalled
 	StatusUpdateAvailable
 	StatusAlreadyUpToDate
+	StatusInstalledNewer
 )
 
 var (
@@ -62,12 +63,9 @@ func CheckInstallStatus() (status InstallStatus, installedExe string, err error)
 
 	same, err := FilesEqualSHA256(curExe, installedExe)
 	if err != nil {
-		return StatusUpdateAvailable, installedExe, nil
+		return classifyInstallStatus(version.Version, ReadInstalledVersion(installedExe), false), installedExe, nil
 	}
-	if same {
-		return StatusAlreadyUpToDate, installedExe, nil
-	}
-	return StatusUpdateAvailable, installedExe, nil
+	return classifyInstallStatus(version.Version, ReadInstalledVersion(installedExe), same), installedExe, nil
 }
 
 // FilesEqualSHA256 reports whether files a and b have identical size and SHA-256 digest.

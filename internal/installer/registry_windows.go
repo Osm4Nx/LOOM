@@ -14,6 +14,7 @@ const (
 	uninstallSubKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\Loom`
 
 	hkeyCurrentUser   uintptr = 0x80000001
+	keyQueryValue     uintptr = 0x0001
 	keySetValue       uintptr = 0x0002
 	keyAllAccess      uintptr = 0x000F003F
 	regSZ             uintptr = 1
@@ -26,6 +27,7 @@ var (
 	advapi32            = syscall.NewLazyDLL("advapi32.dll")
 	procRegCreateKeyExW = advapi32.NewProc("RegCreateKeyExW")
 	procRegOpenKeyExW   = advapi32.NewProc("RegOpenKeyExW")
+	procRegQueryValueExW = advapi32.NewProc("RegQueryValueExW")
 	procRegSetValueExW  = advapi32.NewProc("RegSetValueExW")
 	procRegCloseKey     = advapi32.NewProc("RegCloseKey")
 	procRegDeleteTreeW  = advapi32.NewProc("RegDeleteTreeW")
@@ -119,6 +121,60 @@ func UpdateUninstallVersion(ver string, sizeBytes int64) error {
 		}
 	}
 	return nil
+}
+
+// ReadUninstallDisplayVersion reads DisplayVersion from Loom's HKCU Uninstall key.
+func ReadUninstallDisplayVersion() string {
+	subKeyPtr, err := syscall.UTF16PtrFromString(uninstallSubKey)
+	if err != nil {
+		return ""
+	}
+
+	var hKey uintptr
+	r1, _, _ := procRegOpenKeyExW.Call(
+		hkeyCurrentUser,
+		uintptr(unsafe.Pointer(subKeyPtr)),
+		0,
+		keyQueryValue,
+		uintptr(unsafe.Pointer(&hKey)),
+	)
+	if r1 != 0 {
+		return ""
+	}
+	defer procRegCloseKey.Call(hKey)
+
+	valNamePtr, err := syscall.UTF16PtrFromString("DisplayVersion")
+	if err != nil {
+		return ""
+	}
+
+	var valType uint32
+	var bufLen uint32
+	r2, _, _ := procRegQueryValueExW.Call(
+		hKey,
+		uintptr(unsafe.Pointer(valNamePtr)),
+		0,
+		uintptr(unsafe.Pointer(&valType)),
+		0,
+		uintptr(unsafe.Pointer(&bufLen)),
+	)
+	if r2 != 0 || valType != uint32(regSZ) || bufLen < 2 || bufLen > 1024 {
+		return ""
+	}
+
+	buf := make([]uint16, (bufLen+1)/2)
+	r3, _, _ := procRegQueryValueExW.Call(
+		hKey,
+		uintptr(unsafe.Pointer(valNamePtr)),
+		0,
+		uintptr(unsafe.Pointer(&valType)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&bufLen)),
+	)
+	if r3 != 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf)
 }
 
 // DeleteUninstallRegistry removes the HKCU Uninstall key for Loom.
