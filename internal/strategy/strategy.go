@@ -6,8 +6,8 @@ import (
 	"loom/internal/proxy"
 )
 
-// DefaultStrategies returns the ordered 11-tier pure user-space DPI bypass ladder,
-// including paced multi-record and combined TLS+TCP splits for harsh ISP DPI.
+// DefaultStrategies returns the ordered 15-tier pure user-space DPI bypass ladder,
+// including first-packet TLS header splits and paced multi-record splits for harsh ISP DPI.
 func DefaultStrategies() []proxy.StrategySpec {
 	return []proxy.StrategySpec{
 		{
@@ -15,6 +15,34 @@ func DefaultStrategies() []proxy.StrategySpec {
 			Kind:        proxy.SplitTLSRecSNIMid,
 			SeparateTCP: false,
 			InterDelay:  0,
+		},
+		{
+			Name:        "tcp_split2_tlsrec_sni",
+			Kind:        proxy.SplitTLSRecSNIPlus1,
+			SeparateTCP: true,
+			InterDelay:  4 * time.Millisecond,
+			TCPSplitPos: 2,
+		},
+		{
+			Name:        "tcp_split3_tlsrec_sni",
+			Kind:        proxy.SplitTLSRecSNIPlus1,
+			SeparateTCP: true,
+			InterDelay:  4 * time.Millisecond,
+			TCPSplitPos: 3,
+		},
+		{
+			Name:        "tcp_split2_raw",
+			Kind:        proxy.SplitDirect,
+			SeparateTCP: true,
+			InterDelay:  4 * time.Millisecond,
+			TCPSplitPos: 2,
+		},
+		{
+			Name:        "tcp_split1_tlsrec_sni",
+			Kind:        proxy.SplitTLSRecSNIPlus1,
+			SeparateTCP: true,
+			InterDelay:  4 * time.Millisecond,
+			TCPSplitPos: 1,
 		},
 		{
 			Name:        "tlsrec_sni_plus_tcp",

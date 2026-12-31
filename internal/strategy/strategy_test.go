@@ -30,8 +30,8 @@ import (
 
 func TestDefaultStrategiesOrder(t *testing.T) {
 	list := DefaultStrategies()
-	if len(list) != 11 {
-		t.Fatalf("expected 11 strategies, got %d", len(list))
+	if len(list) != 15 {
+		t.Fatalf("expected 15 strategies, got %d", len(list))
 	}
 	seen := make(map[string]proxy.StrategySpec)
 	for _, s := range list {
@@ -40,9 +40,33 @@ func TestDefaultStrategiesOrder(t *testing.T) {
 		}
 		seen[s.Name] = s
 	}
-	for _, required := range []string{"tlsrec_1byte_sni_tcp", "tlsrec_pos1_tcp_split", "tlsrec_multi_small", "tlsrec_sni_chop_tcp"} {
+	for _, required := range []string{
+		"tcp_split2_tlsrec_sni",
+		"tcp_split3_tlsrec_sni",
+		"tcp_split2_raw",
+		"tcp_split1_tlsrec_sni",
+		"tlsrec_1byte_sni_tcp",
+		"tlsrec_pos1_tcp_split",
+		"tlsrec_multi_small",
+		"tlsrec_sni_chop_tcp",
+	} {
 		if _, ok := seen[required]; !ok {
 			t.Fatalf("missing required strategy %q", required)
+		}
+	}
+	wantEarly := []struct {
+		name string
+		pos  int
+	}{
+		{"tcp_split2_tlsrec_sni", 2},
+		{"tcp_split3_tlsrec_sni", 3},
+		{"tcp_split2_raw", 2},
+		{"tcp_split1_tlsrec_sni", 1},
+	}
+	for i, w := range wantEarly {
+		got := list[i+1]
+		if got.Name != w.name || got.TCPSplitPos != w.pos || !got.SeparateTCP || got.InterDelay != 4*time.Millisecond {
+			t.Fatalf("ladder[%d] = %+v, want name=%s TCPSplitPos=%d SeparateTCP=true InterDelay=4ms", i+1, got, w.name, w.pos)
 		}
 	}
 	chop := seen["tlsrec_sni_chop_tcp"]
@@ -206,6 +230,10 @@ func TestManagerFastPathAndFallback(t *testing.T) {
 		wantOrder := []string{
 			"tlsrec_sni_plus_tcp",
 			"tlsrec_sni_mid",
+			"tcp_split2_tlsrec_sni",
+			"tcp_split3_tlsrec_sni",
+			"tcp_split2_raw",
+			"tcp_split1_tlsrec_sni",
 			"tlsrec_1byte_sni_tcp",
 			"tlsrec_pos1_tcp_split",
 			"tlsrec_multi_small",
@@ -571,14 +599,14 @@ func TestManagerDualSizeProbeRejectsClassicRSTAndSelectsNext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Manager.Select error: %v", err)
 	}
-	if res.Strategy.Name != "tlsrec_sni_plus_tcp" {
-		t.Fatalf("selected %q, want tlsrec_sni_plus_tcp", res.Strategy.Name)
+	if res.Strategy.Name != "tcp_split2_tlsrec_sni" {
+		t.Fatalf("selected %q, want tcp_split2_tlsrec_sni", res.Strategy.Name)
 	}
 	if sawClassicRejected.Load() < 1 {
 		t.Fatalf("expected classic ClientHello to be rejected on tlsrec_sni_mid")
 	}
 	if sawClassicPassed.Load() < 1 {
-		t.Fatalf("expected classic ClientHello to pass on tlsrec_sni_plus_tcp")
+		t.Fatalf("expected classic ClientHello to pass on tcp_split2_tlsrec_sni")
 	}
 	if sawPQSeen.Load() < 2 {
 		t.Fatalf("expected PQ ClientHello on gateway/updates probes, got %d", sawPQSeen.Load())
@@ -593,7 +621,184 @@ func TestManagerDualSizeProbeRejectsClassicRSTAndSelectsNext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.LastStrategy != "tlsrec_sni_plus_tcp" {
-		t.Fatalf("persisted LastStrategy = %q, want tlsrec_sni_plus_tcp", cfg.LastStrategy)
+	if cfg.LastStrategy != "tcp_split2_tlsrec_sni" {
+		t.Fatalf("persisted LastStrategy = %q, want tcp_split2_tlsrec_sni", cfg.LastStrategy)
+	}
+}
+
+func TestManagerTLS12ProbeRejects1400ByteRSTAndSelectsTCPSplit2(t *testing.T) {
+	cert, gwPool := generateCertForHosts(t, "discord.com", "updates.discord.com")
+	gwLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gwLn.Close()
+
+	gwSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v10/gateway" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"url":"wss://gateway.discord.gg"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("U"), 2048))
+		}),
+	}
+	go func() { _ = gwSrv.Serve(gwLn) }()
+	defer gwSrv.Close()
+	_, gwPort, _ := net.SplitHostPort(gwLn.Addr().String())
+
+	var (
+		sawTLS13Pass atomic.Int32
+		sawTLS12RST  atomic.Int32
+		sawTLS12Pass atomic.Int32
+	)
+	var pxy *proxy.Server
+
+	dpiLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dpiLn.Close()
+
+	go func() {
+		for {
+			c, err := dpiLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(client net.Conn) {
+				defer client.Close()
+				up, err := net.DialTimeout("tcp", gwLn.Addr().String(), 2*time.Second)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+
+				stratName := pxy.Strategy().Name
+
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(up, client)
+					if cw, ok := up.(interface{ CloseWrite() error }); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					buf := make([]byte, 4096)
+					var seen []byte
+					var total int
+					seenPlainCert := false
+					for {
+						n, rErr := up.Read(buf)
+						if n > 0 {
+							chunk := buf[:n]
+							if len(seen) < 8192 {
+								seen = append(seen, chunk...)
+								if bytes.Contains(seen, []byte("updates.discord.com")) {
+									seenPlainCert = true
+								}
+							}
+							if stratName == "tlsrec_sni_mid" && seenPlainCert && total+n >= 1400 {
+								rem := max(0, 1400-total)
+								if rem > 0 {
+									_, _ = client.Write(chunk[:rem])
+								}
+								sawTLS12RST.Add(1)
+								if tc, ok := client.(*net.TCPConn); ok {
+									_ = tc.SetLinger(0)
+								}
+								_ = client.Close()
+								_ = up.Close()
+								return
+							}
+							if _, wErr := client.Write(chunk); wErr != nil {
+								return
+							}
+							total += n
+						}
+						if rErr != nil {
+							if seenPlainCert {
+								sawTLS12Pass.Add(1)
+							} else {
+								sawTLS13Pass.Add(1)
+							}
+							if cw, ok := client.(interface{ CloseWrite() error }); ok {
+								_ = cw.CloseWrite()
+							}
+							return
+						}
+					}
+				}()
+				wg.Wait()
+			}(c)
+		}
+	}()
+
+	pxy = proxy.NewServer(
+		dns.NewResolver(),
+		DefaultStrategies()[0],
+		proxy.WithDialContext(func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(dctx, "tcp", dpiLn.Addr().String())
+		}),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxyAddr, err := pxy.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pxy.Close()
+
+	var logBuf syncLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr := NewManager(
+		nil,
+		pxy,
+		proxyAddr,
+		WithConfigPath(cfgPath),
+		WithLogger(logger),
+		WithProbeURL("https://discord.com:"+gwPort+"/api/v10/gateway"),
+		WithSecondaryProbeURL("https://updates.discord.com:"+gwPort+"/"),
+		WithTLSConfig(&tls.Config{RootCAs: gwPool, MinVersion: tls.VersionTLS12}),
+	)
+
+	res, err := mgr.Select(ctx)
+	if err != nil {
+		t.Fatalf("Manager.Select error: %v", err)
+	}
+	if res.Strategy.Name != "tcp_split2_tlsrec_sni" {
+		t.Fatalf("selected %q, want tcp_split2_tlsrec_sni", res.Strategy.Name)
+	}
+	if sawTLS13Pass.Load() < 1 {
+		t.Fatalf("expected TLS 1.3 probe to pass on tlsrec_sni_mid")
+	}
+	if sawTLS12RST.Load() < 1 {
+		t.Fatalf("expected TLS 1.2 probe to trigger 1400-byte RST on tlsrec_sni_mid")
+	}
+	if sawTLS12Pass.Load() < 1 {
+		t.Fatalf("expected TLS 1.2 probe to succeed on tcp_split2_tlsrec_sni")
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "rejected=") || !strings.Contains(logs, "tlsrec_sni_mid:updates_tls12/") {
+		t.Fatalf("expected updates_tls12 rejection in summary log, got:\n%s", logs)
+	}
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LastStrategy != "tcp_split2_tlsrec_sni" {
+		t.Fatalf("persisted LastStrategy = %q, want tcp_split2_tlsrec_sni", cfg.LastStrategy)
 	}
 }

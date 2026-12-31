@@ -2,6 +2,13 @@
 
 All notable changes to **Loom** are documented in this file.
 
+## [1.1.4] - 2026-12-31
+
+### Added
+- First-packet raw TCP header splitting (`TCPSplitPos` in `proxy.StrategySpec`) and `SplitTLSRecSNIPlus1` (`sni+1` TLS record fragmentation), introducing `tcp_split2_tlsrec_sni`, `tcp_split3_tlsrec_sni`, `tcp_split2_raw`, and `tcp_split1_tlsrec_sni` right after `tlsrec_sni_mid` to break the 5-byte TLS record header across separate TCP segments.
+- Mandatory TLS 1.2 (`MinVersion: TLS 1.2, MaxVersion: TLS 1.2`) probe stage (`updates_tls12`) against `https://updates.discord.com` in `Manager.Probe` to reject strategies whose TLS 1.2 server certificate triggers ISP DPI RST at ~1400 bytes.
+- Dedicated `updates.discord.com (TLS 1.2)` verification line in `loom-cli.exe --check`.
+
 ## [1.1.3] - 2026-12-31
 
 ### Added

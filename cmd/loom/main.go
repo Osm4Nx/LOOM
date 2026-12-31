@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,13 +28,20 @@ import (
 
 const maxLogSizeBytes = 1 << 20 // 1 MiB
 
-var checkEndpoints = []string{
-	"https://discord.com/api/v10/gateway",
-	"https://gateway.discord.gg",
-	"https://cdn.discordapp.com",
-	"https://updates.discord.com",
-	"https://discord.com/api/updates/stable?platform=win",
-	"https://dl.discordapp.net",
+type checkTarget struct {
+	label string
+	url   string
+	tls12 bool
+}
+
+var checkTargets = []checkTarget{
+	{label: "https://discord.com/api/v10/gateway", url: "https://discord.com/api/v10/gateway"},
+	{label: "https://gateway.discord.gg", url: "https://gateway.discord.gg"},
+	{label: "https://cdn.discordapp.com", url: "https://cdn.discordapp.com"},
+	{label: "https://updates.discord.com", url: "https://updates.discord.com"},
+	{label: "updates.discord.com (TLS 1.2)", url: "https://updates.discord.com", tls12: true},
+	{label: "https://discord.com/api/updates/stable?platform=win", url: "https://discord.com/api/updates/stable?platform=win"},
+	{label: "https://dl.discordapp.net", url: "https://dl.discordapp.net"},
 }
 
 func main() {
@@ -334,16 +342,16 @@ func runCheck(ctx context.Context, logger *slog.Logger, logPath string) int {
 	proxyURL, _ := url.Parse("http://" + proxyAddr)
 	allOK := true
 
-	for _, endpoint := range checkEndpoints {
-		status, latency, probeErr := probeEndpoint(ctx, proxyURL, endpoint)
+	for _, target := range checkTargets {
+		status, latency, probeErr := probeEndpoint(ctx, proxyURL, target.url, target.tls12)
 		if probeErr != nil {
 			allOK = false
-			logger.Error("uc noktasi testi basarisiz", "url", endpoint, "err", probeErr)
-			fmt.Printf("  [FAIL] %-38s | %4d ms | hata: %v\n", endpoint, latency.Milliseconds(), probeErr)
+			logger.Error("uc noktasi testi basarisiz", "target", target.label, "url", target.url, "tls12", target.tls12, "err", probeErr)
+			fmt.Printf("  [FAIL] %-38s | %4d ms | hata: %v\n", target.label, latency.Milliseconds(), probeErr)
 			continue
 		}
-		logger.Info("uc noktasi testi basarili", "url", endpoint, "status", status, "latency_ms", latency.Milliseconds())
-		fmt.Printf("  [PASS] %-38s | HTTP %d | %4d ms\n", endpoint, status, latency.Milliseconds())
+		logger.Info("uc noktasi testi basarili", "target", target.label, "url", target.url, "tls12", target.tls12, "status", status, "latency_ms", latency.Milliseconds())
+		fmt.Printf("  [PASS] %-38s | HTTP %d | %4d ms\n", target.label, status, latency.Milliseconds())
 	}
 
 	if !allOK {
@@ -352,9 +360,18 @@ func runCheck(ctx context.Context, logger *slog.Logger, logPath string) int {
 	return 0
 }
 
-func probeEndpoint(ctx context.Context, proxyURL *url.URL, endpoint string) (int, time.Duration, error) {
+func probeEndpoint(ctx context.Context, proxyURL *url.URL, endpoint string, forceTLS12 bool) (int, time.Duration, error) {
+	var tlsCfg *tls.Config
+	if forceTLS12 {
+		tlsCfg = &tls.Config{
+			MinVersion:       tls.VersionTLS12,
+			MaxVersion:       tls.VersionTLS12,
+			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+		}
+	}
 	tr := &http.Transport{
 		Proxy:             http.ProxyURL(proxyURL),
+		TLSClientConfig:   tlsCfg,
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: false,
 	}

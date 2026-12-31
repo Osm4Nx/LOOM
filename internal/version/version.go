@@ -1,7 +1,7 @@
 package version
 
 // Version is the application semantic version (overridable via -ldflags "-X loom/internal/version.Version=...").
-var Version = "1.1.3"
+var Version = "1.1.4"
 
 const (
 	RepoOwner = "Osm4Nx"

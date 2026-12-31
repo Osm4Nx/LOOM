@@ -486,6 +486,10 @@ func TestProxyServerAllStrategiesAndBypassEndToEnd(t *testing.T) {
 
 	strategies := []StrategySpec{
 		{Name: "tlsrec_sni_mid", Kind: SplitTLSRecSNIMid, SeparateTCP: false},
+		{Name: "tcp_split2_tlsrec_sni", Kind: SplitTLSRecSNIPlus1, SeparateTCP: true, InterDelay: time.Millisecond, TCPSplitPos: 2},
+		{Name: "tcp_split3_tlsrec_sni", Kind: SplitTLSRecSNIPlus1, SeparateTCP: true, InterDelay: time.Millisecond, TCPSplitPos: 3},
+		{Name: "tcp_split2_raw", Kind: SplitDirect, SeparateTCP: true, InterDelay: time.Millisecond, TCPSplitPos: 2},
+		{Name: "tcp_split1_tlsrec_sni", Kind: SplitTLSRecSNIPlus1, SeparateTCP: true, InterDelay: time.Millisecond, TCPSplitPos: 1},
 		{Name: "tlsrec_sni_plus_tcp", Kind: SplitTLSRecSNIMid, SeparateTCP: true, InterDelay: time.Millisecond},
 		{Name: "tlsrec_1byte_sni_tcp", Kind: SplitTLSRec1AndSNI, SeparateTCP: true, InterDelay: time.Millisecond},
 		{Name: "tlsrec_pos1_tcp_split", Kind: SplitTLSRecPos1TCPSplit, SeparateTCP: true, InterDelay: time.Millisecond},
@@ -1358,5 +1362,144 @@ func TestProxyTwoPartClientHelloFullReadAndDesync(t *testing.T) {
 	if !bytes.Equal(reassembled, splitter.captured[TLSHeaderLen:]) {
 		t.Fatalf("desynced ClientHello payload mismatch: got %d bytes want %d bytes",
 			len(reassembled), wantPayloadLen)
+	}
+}
+
+func TestTCPSplit2FirstWriteAndReassembly(t *testing.T) {
+	tlsAddr, pool, stopTLS := startLocalHTTPSGatewayForProxyTest(t, "updates.discord.com")
+	defer stopTLS()
+
+	cases := []struct {
+		name      string
+		spec      StrategySpec
+		expectRec int
+	}{
+		{
+			name: "tcp_split2_tlsrec_sni",
+			spec: StrategySpec{
+				Name:        "tcp_split2_tlsrec_sni",
+				Kind:        SplitTLSRecSNIPlus1,
+				SeparateTCP: true,
+				InterDelay:  2 * time.Millisecond,
+				TCPSplitPos: 2,
+			},
+			expectRec: 2,
+		},
+		{
+			name: "tcp_split2_raw",
+			spec: StrategySpec{
+				Name:        "tcp_split2_raw",
+				Kind:        SplitDirect,
+				SeparateTCP: true,
+				InterDelay:  2 * time.Millisecond,
+				TCPSplitPos: 2,
+			},
+			expectRec: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := buildSmallClassicClientHello("updates.discord.com")
+			chunks := buildChunks(orig, tc.spec)
+			if len(chunks) != 2 {
+				t.Fatalf("expected 2 TCP chunks, got %d", len(chunks))
+			}
+			if !bytes.Equal(chunks[0], []byte{0x16, 0x03}) {
+				t.Fatalf("first chunk = %x, want 1603", chunks[0])
+			}
+			joined := append(append([]byte{}, chunks[0]...), chunks[1]...)
+			if tc.expectRec == 2 {
+				rec1Len := int(binary.BigEndian.Uint16(joined[3:5]))
+				rec1 := joined[:TLSHeaderLen+rec1Len]
+				rec2Off := TLSHeaderLen + rec1Len
+				rec2Len := int(binary.BigEndian.Uint16(joined[rec2Off+3 : rec2Off+5]))
+				rec2 := joined[rec2Off : rec2Off+TLSHeaderLen+rec2Len]
+				if rec2Off+TLSHeaderLen+rec2Len != len(joined) {
+					t.Fatalf("unexpected joined TLS record length: got %d want %d", rec2Off+TLSHeaderLen+rec2Len, len(joined))
+				}
+				if bytes.Contains(rec1, []byte("updates.discord.com")) || bytes.Contains(rec2, []byte("updates.discord.com")) {
+					t.Fatal("SNI was not broken across TLS records")
+				}
+				reassembled := append(append([]byte{}, rec1[TLSHeaderLen:]...), rec2[TLSHeaderLen:]...)
+				if !bytes.Equal(reassembled, orig[TLSHeaderLen:]) {
+					t.Fatal("TLS record payload mismatch after reassembly")
+				}
+			} else if !bytes.Equal(joined, orig) {
+				t.Fatal("raw split reassembly mismatch")
+			}
+
+			var (
+				recMu    sync.Mutex
+				recorder *writeRecorderConn
+			)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			srv := NewServer(
+				dns.NewResolver(),
+				tc.spec,
+				WithDialContext(func(dctx context.Context, network, addr string) (net.Conn, error) {
+					raw, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(dctx, "tcp", tlsAddr)
+					if err != nil {
+						return nil, err
+					}
+					wr := &writeRecorderConn{Conn: raw}
+					recMu.Lock()
+					recorder = wr
+					recMu.Unlock()
+					return wr, nil
+				}),
+			)
+			proxyAddr, err := srv.Start(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srv.Close()
+
+			proxyURL, _ := url.Parse("http://" + proxyAddr)
+			client := &http.Client{
+				Transport: &http.Transport{
+					Proxy: http.ProxyURL(proxyURL),
+					TLSClientConfig: &tls.Config{
+						RootCAs:          pool,
+						MinVersion:       tls.VersionTLS12,
+						MaxVersion:       tls.VersionTLS12,
+						CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+					},
+					DisableKeepAlives: true,
+				},
+				Timeout: 5 * time.Second,
+			}
+
+			resp, err := client.Get("https://updates.discord.com/")
+			if err != nil {
+				t.Fatalf("TLS 1.2 request failed under %s: %v", tc.name, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+				t.Fatalf("unexpected response (%d): %q", resp.StatusCode, string(body))
+			}
+
+			recMu.Lock()
+			wr := recorder
+			recMu.Unlock()
+			if wr == nil {
+				t.Fatal("expected writeRecorderConn")
+			}
+			writes := wr.Snapshot()
+			if len(writes) < 2 {
+				t.Fatalf("expected >= 2 upstream writes, got %d", len(writes))
+			}
+			if !bytes.Equal(writes[0], []byte{0x16, 0x03}) {
+				t.Fatalf("first upstream TCP write = %x, want exact 2 bytes 1603", writes[0])
+			}
+			if tc.expectRec == 2 {
+				if bytes.Contains(writes[1], []byte("updates.discord.com")) {
+					t.Fatal("second write still contains unbroken SNI")
+				}
+			}
+		})
 	}
 }

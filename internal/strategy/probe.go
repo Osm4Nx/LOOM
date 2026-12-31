@@ -373,6 +373,7 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 			stage  string
 			tlsCfg *tls.Config
 		}{
+			{stage: "updates_tls12", tlsCfg: buildTLS12ProbeTLSConfig(m.tlsConfig)},
 			{stage: "updates_classic", tlsCfg: buildClassicProbeTLSConfig(m.tlsConfig)},
 			{stage: "updates_pq", tlsCfg: buildPQProbeTLSConfig(m.tlsConfig)},
 		}
@@ -439,6 +440,21 @@ func (m *Manager) probeSecondary(ctx context.Context, proxyURL *url.URL, stage s
 		return "http_err", fmt.Errorf("secondary probe (%s) %s HTTP %d", stage, m.secondaryProbeURL, secResp.StatusCode)
 	}
 	return "", nil
+}
+
+// buildTLS12ProbeTLSConfig forces TLS 1.2 only (matching Discord.exe's updater handshake
+// where the server certificate is sent in plaintext and inspected by ISP DPI).
+func buildTLS12ProbeTLSConfig(base *tls.Config) *tls.Config {
+	var cfg *tls.Config
+	if base != nil {
+		cfg = base.Clone()
+	} else {
+		cfg = &tls.Config{}
+	}
+	cfg.MinVersion = tls.VersionTLS12
+	cfg.MaxVersion = tls.VersionTLS12
+	cfg.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
+	return cfg
 }
 
 // buildClassicProbeTLSConfig forces a small (<512B) non-PQ X25519 ClientHello,

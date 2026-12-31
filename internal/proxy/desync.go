@@ -20,6 +20,7 @@ const (
 	SplitTLSRecPos1TCPSplit
 	SplitTLSRecMultiSmall
 	SplitTLSRecSNIChop
+	SplitTLSRecSNIPlus1
 )
 
 // StrategySpec describes a ClientHello splitting strategy applied to Discord connections.
@@ -28,6 +29,7 @@ type StrategySpec struct {
 	Kind        SplitKind
 	SeparateTCP bool
 	InterDelay  time.Duration
+	TCPSplitPos int
 }
 
 // WriteClientHello transmits a complete TLS ClientHello record over conn according to spec.
@@ -61,7 +63,43 @@ func buildChunks(record []byte, spec StrategySpec) [][]byte {
 		}
 	}
 
+	chunks := buildBaseChunks(record, spec, sniStart, sniEnd, sniMid, hasSNI)
+	if spec.TCPSplitPos > 0 {
+		var payload []byte
+		if len(chunks) == 1 {
+			payload = chunks[0]
+		} else {
+			payload = bytes.Join(chunks, nil)
+		}
+		if spec.TCPSplitPos < len(payload) {
+			return [][]byte{payload[:spec.TCPSplitPos], payload[spec.TCPSplitPos:]}
+		}
+		return [][]byte{payload}
+	}
+	return chunks
+}
+
+func buildBaseChunks(record []byte, spec StrategySpec, sniStart, sniEnd, sniMid int, hasSNI bool) [][]byte {
 	switch spec.Kind {
+	case SplitTLSRecSNIPlus1:
+		var splitOff int
+		switch {
+		case hasSNI && sniStart+1 > TLSHeaderLen && sniStart+1 < sniEnd:
+			splitOff = (sniStart + 1) - TLSHeaderLen
+		case hasSNI:
+			splitOff = sniMid - TLSHeaderLen
+		default:
+			splitOff = 1
+		}
+		recs, err := SplitTLSRecords(record, splitOff)
+		if err != nil {
+			return [][]byte{record}
+		}
+		if !spec.SeparateTCP {
+			return [][]byte{bytes.Join(recs, nil)}
+		}
+		return recs
+
 	case SplitTLSRecSNIMid:
 		if !hasSNI {
 			return [][]byte{record}

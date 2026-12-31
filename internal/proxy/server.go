@@ -527,7 +527,7 @@ func diagAttrs(spec StrategySpec, desync bool, chLen int, rxBytes, txBytes int64
 }
 
 func isDesyncApplied(spec StrategySpec, isClientHello bool) bool {
-	return isClientHello && spec.Kind != SplitDirect
+	return isClientHello && (spec.Kind != SplitDirect || spec.TCPSplitPos > 0)
 }
 
 func (s *Server) escalateClientHello(
