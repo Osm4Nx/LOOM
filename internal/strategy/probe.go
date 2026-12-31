@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,12 +35,13 @@ var (
 	ErrDoHFailed = errors.New("doh_failed")
 )
 
-// ProbeResult captures the outcome of testing a single strategy against Discord's gateway endpoint.
+// ProbeResult captures the outcome of testing a single strategy against Discord's endpoints.
 type ProbeResult struct {
 	Strategy   proxy.StrategySpec
 	Latency    time.Duration
 	StatusCode int
 	GatewayURL string
+	Stage      string
 	Reason     string
 	Err        error
 }
@@ -66,6 +68,7 @@ type Manager struct {
 	logger            *slog.Logger
 	clock             func() time.Time
 	probeFn           func(ctx context.Context, spec proxy.StrategySpec) ProbeResult
+	persistMu         sync.Mutex
 }
 
 // Option configures a strategy Manager.
@@ -261,7 +264,7 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 
 	tr := &http.Transport{
 		Proxy:             http.ProxyURL(proxyURL),
-		TLSClientConfig:   buildProbeTLSConfig(m.tlsConfig),
+		TLSClientConfig:   buildPQProbeTLSConfig(m.tlsConfig),
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: false,
 	}
@@ -277,6 +280,7 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, m.probeURL, nil)
 	if err != nil {
+		res.Stage = "gateway"
 		res.Reason = "http_err"
 		res.Err = err
 		res.Latency = m.clock().Sub(start)
@@ -288,10 +292,12 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 	resp, err := client.Do(req)
 	res.Latency = m.clock().Sub(start)
 	if err != nil {
+		res.Stage = "gateway"
 		res.Reason = classifyProbeError(err, m.server)
 		res.Err = err
 		m.logger.Warn("strateji basarisiz",
 			"strategy", spec.Name,
+			"stage", res.Stage,
 			"reason", res.Reason,
 			"latency_ms", res.Latency.Milliseconds(),
 			"err", err,
@@ -302,11 +308,16 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 	res.StatusCode = resp.StatusCode
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	if err == nil {
+		_, err = io.Copy(io.Discard, resp.Body)
+	}
 	if err != nil {
+		res.Stage = "gateway"
 		res.Reason = classifyProbeError(err, m.server)
 		res.Err = err
 		m.logger.Warn("strateji basarisiz",
 			"strategy", spec.Name,
+			"stage", res.Stage,
 			"reason", res.Reason,
 			"latency_ms", res.Latency.Milliseconds(),
 			"err", err,
@@ -314,10 +325,12 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 		return res
 	}
 	if resp.StatusCode != http.StatusOK {
+		res.Stage = "gateway"
 		res.Reason = "http_err"
 		res.Err = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 		m.logger.Warn("strateji basarisiz",
 			"strategy", spec.Name,
+			"stage", res.Stage,
 			"reason", res.Reason,
 			"status", resp.StatusCode,
 			"latency_ms", res.Latency.Milliseconds(),
@@ -329,10 +342,12 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 		URL string `json:"url"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
+		res.Stage = "gateway"
 		res.Reason = "http_err"
 		res.Err = fmt.Errorf("invalid gateway JSON: %w", err)
 		m.logger.Warn("strateji basarisiz",
 			"strategy", spec.Name,
+			"stage", res.Stage,
 			"reason", res.Reason,
 			"latency_ms", res.Latency.Milliseconds(),
 			"err", err,
@@ -340,10 +355,12 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 		return res
 	}
 	if !strings.HasPrefix(payload.URL, "wss://") {
+		res.Stage = "gateway"
 		res.Reason = "http_err"
 		res.Err = fmt.Errorf("unexpected gateway url %q", payload.URL)
 		m.logger.Warn("strateji basarisiz",
 			"strategy", spec.Name,
+			"stage", res.Stage,
 			"reason", res.Reason,
 			"latency_ms", res.Latency.Milliseconds(),
 			"err", res.Err,
@@ -352,47 +369,30 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 	}
 
 	if m.secondaryProbeURL != "" {
-		secCtx, secCancel := context.WithTimeout(ctx, m.probeTimeout)
-		secReq, secReqErr := http.NewRequestWithContext(secCtx, http.MethodGet, m.secondaryProbeURL, nil)
-		if secReqErr != nil {
-			secCancel()
-			res.Reason = "http_err"
-			res.Err = secReqErr
-			res.Latency = m.clock().Sub(start)
-			return res
+		secChecks := []struct {
+			stage  string
+			tlsCfg *tls.Config
+		}{
+			{stage: "updates_classic", tlsCfg: buildClassicProbeTLSConfig(m.tlsConfig)},
+			{stage: "updates_pq", tlsCfg: buildPQProbeTLSConfig(m.tlsConfig)},
 		}
-		secReq.Header.Set("User-Agent", version.UserAgent())
-
-		secResp, secErr := client.Do(secReq)
-		if secErr != nil {
-			secCancel()
-			res.Reason = classifyProbeError(secErr, m.server)
-			res.Err = fmt.Errorf("secondary probe %s: %w", m.secondaryProbeURL, secErr)
-			res.Latency = m.clock().Sub(start)
-			m.logger.Warn("ikincil strateji probu basarisiz",
-				"strategy", spec.Name,
-				"target", m.secondaryProbeURL,
-				"reason", res.Reason,
-				"latency_ms", res.Latency.Milliseconds(),
-				"err", res.Err,
-			)
-			return res
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(secResp.Body, 4096))
-		_ = secResp.Body.Close()
-		secCancel()
-		if secResp.StatusCode >= http.StatusInternalServerError {
-			res.Reason = "http_err"
-			res.Err = fmt.Errorf("secondary probe %s HTTP %d", m.secondaryProbeURL, secResp.StatusCode)
-			res.Latency = m.clock().Sub(start)
-			m.logger.Warn("ikincil strateji probu basarisiz",
-				"strategy", spec.Name,
-				"target", m.secondaryProbeURL,
-				"reason", res.Reason,
-				"status", secResp.StatusCode,
-				"latency_ms", res.Latency.Milliseconds(),
-			)
-			return res
+		for _, chk := range secChecks {
+			reason, secErr := m.probeSecondary(ctx, proxyURL, chk.stage, chk.tlsCfg)
+			if secErr != nil {
+				res.Stage = chk.stage
+				res.Reason = reason
+				res.Err = secErr
+				res.Latency = m.clock().Sub(start)
+				m.logger.Warn("ikincil strateji probu basarisiz",
+					"strategy", spec.Name,
+					"stage", chk.stage,
+					"target", m.secondaryProbeURL,
+					"reason", res.Reason,
+					"latency_ms", res.Latency.Milliseconds(),
+					"err", res.Err,
+				)
+				return res
+			}
 		}
 	}
 
@@ -401,21 +401,72 @@ func (m *Manager) Probe(ctx context.Context, spec proxy.StrategySpec) ProbeResul
 	return res
 }
 
-// buildProbeTLSConfig enforces Post-Quantum X25519MLKEM768 key share curves so probe
-// ClientHello packets exceed ~1500 bytes, matching Chromium/Discord DPI behavior.
-func buildProbeTLSConfig(base *tls.Config) *tls.Config {
+func (m *Manager) probeSecondary(ctx context.Context, proxyURL *url.URL, stage string, tlsCfg *tls.Config) (string, error) {
+	m.server.ClearLastConnectError()
+
+	tr := &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		TLSClientConfig:   tlsCfg,
+		DisableKeepAlives: true,
+		ForceAttemptHTTP2: false,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   m.probeTimeout,
+	}
+
+	secCtx, secCancel := context.WithTimeout(ctx, m.probeTimeout)
+	defer secCancel()
+
+	secReq, secReqErr := http.NewRequestWithContext(secCtx, http.MethodGet, m.secondaryProbeURL, nil)
+	if secReqErr != nil {
+		return "http_err", secReqErr
+	}
+	secReq.Header.Set("User-Agent", version.UserAgent())
+
+	secResp, secErr := client.Do(secReq)
+	if secErr != nil {
+		return classifyProbeError(secErr, m.server), fmt.Errorf("secondary probe (%s) %s: %w", stage, m.secondaryProbeURL, secErr)
+	}
+	_, copyErr := io.Copy(io.Discard, secResp.Body)
+	_ = secResp.Body.Close()
+	if copyErr != nil {
+		return classifyProbeError(copyErr, m.server), fmt.Errorf("secondary probe (%s) %s body: %w", stage, m.secondaryProbeURL, copyErr)
+	}
+	if secResp.StatusCode >= http.StatusInternalServerError {
+		return "http_err", fmt.Errorf("secondary probe (%s) %s HTTP %d", stage, m.secondaryProbeURL, secResp.StatusCode)
+	}
+	return "", nil
+}
+
+// buildClassicProbeTLSConfig forces a small (<512B) non-PQ X25519 ClientHello,
+// matching Discord's built-in updater behavior.
+func buildClassicProbeTLSConfig(base *tls.Config) *tls.Config {
 	var cfg *tls.Config
 	if base != nil {
 		cfg = base.Clone()
 	} else {
 		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
-	if len(cfg.CurvePreferences) == 0 {
-		cfg.CurvePreferences = []tls.CurveID{
-			tls.X25519MLKEM768,
-			tls.X25519,
-			tls.CurveP256,
-		}
+	cfg.CurvePreferences = []tls.CurveID{tls.X25519}
+	return cfg
+}
+
+// buildPQProbeTLSConfig enforces Post-Quantum X25519MLKEM768 key share curves so probe
+// ClientHello packets exceed ~1500 bytes, matching Chromium/Discord DPI behavior.
+func buildPQProbeTLSConfig(base *tls.Config) *tls.Config {
+	var cfg *tls.Config
+	if base != nil {
+		cfg = base.Clone()
+	} else {
+		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	cfg.CurvePreferences = []tls.CurveID{
+		tls.X25519MLKEM768,
+		tls.X25519,
+		tls.CurveP256,
 	}
 	return cfg
 }
@@ -430,6 +481,7 @@ func (m *Manager) Select(ctx context.Context) (ProbeResult, error) {
 	}
 
 	var errs []error
+	var rejected []string
 	testedCached := ""
 
 	if m.configPath != "" {
@@ -444,6 +496,7 @@ func (m *Manager) Select(ctx context.Context) (ProbeResult, error) {
 					_ = m.persist(spec.Name)
 					return res, nil
 				}
+				rejected = append(rejected, formatRejected(spec.Name, res))
 				errs = append(errs, fmt.Errorf("%s (cached, %s): %w", spec.Name, res.Reason, res.Err))
 			}
 		}
@@ -462,18 +515,45 @@ func (m *Manager) Select(ctx context.Context) (ProbeResult, error) {
 				m.server.SetStrategy(spec)
 			}
 			_ = m.persist(spec.Name)
+			if len(rejected) > 0 {
+				m.logger.Info("strateji probu ozeti",
+					"selected", spec.Name,
+					"rejected", strings.Join(rejected, ","),
+				)
+			}
 			return res, nil
 		}
+		rejected = append(rejected, formatRejected(spec.Name, res))
 		errs = append(errs, fmt.Errorf("%s (%s): %w", spec.Name, res.Reason, res.Err))
 	}
 
+	if len(rejected) > 0 {
+		m.logger.Info("strateji probu ozeti",
+			"selected", "",
+			"rejected", strings.Join(rejected, ","),
+		)
+	}
 	return ProbeResult{}, fmt.Errorf("%w: %w", ErrAllStrategiesFailed, errors.Join(errs...))
+}
+
+func formatRejected(name string, res ProbeResult) string {
+	switch {
+	case res.Stage != "" && res.Reason != "":
+		return fmt.Sprintf("%s:%s/%s", name, res.Stage, res.Reason)
+	case res.Reason != "":
+		return fmt.Sprintf("%s:%s", name, res.Reason)
+	default:
+		return name
+	}
 }
 
 func (m *Manager) persist(strategyName string) error {
 	if m.configPath == "" {
 		return nil
 	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	provider := ""
 	if m.resolver != nil {
 		provider = m.resolver.ActiveProvider()

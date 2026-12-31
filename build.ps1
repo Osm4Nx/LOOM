@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.1.2"
+    [string]$Version = "1.1.3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,13 +20,13 @@ try {
     New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
     Write-Host "Derleniyor: dist\loom.exe (GUI sessiz baslatici)..."
-    go build -trimpath -ldflags="-s -w -H=windowsgui -X loom/internal/version.Version=$Version" -o "dist\loom.exe" "./cmd/loom"
+    go build -trimpath -ldflags="-H=windowsgui" -o "dist\loom.exe" "./cmd/loom"
     if ($LASTEXITCODE -ne 0) {
         throw "dist\loom.exe derlemesi basarisiz."
     }
 
     Write-Host "Derleniyor: dist\loom-cli.exe (CLI / --check / --debug)..."
-    go build -trimpath -ldflags="-s -w -X loom/internal/version.Version=$Version" -o "dist\loom-cli.exe" "./cmd/loom"
+    go build -trimpath -o "dist\loom-cli.exe" "./cmd/loom"
     if ($LASTEXITCODE -ne 0) {
         throw "dist\loom-cli.exe derlemesi basarisiz."
     }

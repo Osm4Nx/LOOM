@@ -6,13 +6,32 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"loom/internal/dns"
 )
 
 const tcpKeepAlivePeriod = 30 * time.Second
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
+// RelayStats summarizes byte counters, duration, and directional errors of a TCP relay.
+type RelayStats struct {
+	RxBytes   int64
+	TxBytes   int64
+	Elapsed   time.Duration
+	RemoteErr error
+	ClientErr error
+	Err       error
+}
 
 var (
 	// ErrDoH classifies upstream DNS resolution failures inside the proxy.
@@ -88,6 +107,15 @@ func configureTCPConn(conn net.Conn) {
 // Relay runs an untimed bidirectional TCP tunnel between client and remote.
 // All deadlines are cleared so long-lived Discord gateway WebSockets never time out.
 func Relay(client, remote net.Conn) error {
+	return RelayWithStats(client, remote).Err
+}
+
+// RelayWithStats runs an untimed bidirectional TCP tunnel between client and remote
+// and returns transferred byte counts, duration, and directional errors.
+func RelayWithStats(client, remote net.Conn) RelayStats {
+	start := time.Now()
+	var stats RelayStats
+
 	_ = client.SetDeadline(time.Time{})
 	_ = remote.SetDeadline(time.Time{})
 
@@ -95,42 +123,108 @@ func Relay(client, remote net.Conn) error {
 	if bc, ok := client.(*BufferedConn); ok {
 		buffered, err := bc.DrainBuffered()
 		if err != nil {
-			return err
+			stats.Elapsed = time.Since(start)
+			if !isBenignCloseErr(err) {
+				stats.ClientErr = err
+				stats.Err = err
+			}
+			return stats
 		}
 		if len(buffered) > 0 {
-			if err := writeAll(remote, buffered); err != nil {
-				return err
+			nw, err := writeAllCount(remote, buffered)
+			stats.TxBytes += int64(nw)
+			if err != nil {
+				stats.Elapsed = time.Since(start)
+				if !isBenignCloseErr(err) {
+					stats.RemoteErr = err
+					stats.Err = err
+				}
+				return stats
 			}
 		}
 		client = bc.Unwrap()
 	}
 
-	var wg sync.WaitGroup
+	var (
+		wg                     sync.WaitGroup
+		txBytes, rxBytes       int64
+		cReadErr, rWriteErr    error
+		rReadErr, cWriteErr    error
+	)
 	wg.Add(2)
 
-	errCh := make(chan error, 2)
-
-	copyDir := func(dst, src net.Conn) {
+	go func() {
 		defer wg.Done()
-		_, err := io.Copy(dst, src)
-		closeWrite(dst)
-		if err != nil && !isBenignCloseErr(err) {
-			errCh <- err
-		}
-	}
+		txBytes, cReadErr, rWriteErr = copyBuffered(remote, client)
+		closeWrite(remote)
+	}()
 
-	go copyDir(remote, client)
-	go copyDir(client, remote)
+	go func() {
+		defer wg.Done()
+		rxBytes, rReadErr, cWriteErr = copyBuffered(client, remote)
+		closeWrite(client)
+	}()
 
 	wg.Wait()
-	close(errCh)
 
-	for err := range errCh {
-		if err != nil {
-			return err
+	stats.TxBytes += txBytes
+	stats.RxBytes += rxBytes
+	stats.Elapsed = time.Since(start)
+
+	if rReadErr != nil && !isBenignCloseErr(rReadErr) {
+		stats.RemoteErr = rReadErr
+	} else if rWriteErr != nil && !isBenignCloseErr(rWriteErr) {
+		stats.RemoteErr = rWriteErr
+	}
+
+	if cReadErr != nil && !isBenignCloseErr(cReadErr) {
+		stats.ClientErr = cReadErr
+	} else if cWriteErr != nil && !isBenignCloseErr(cWriteErr) {
+		stats.ClientErr = cWriteErr
+	}
+
+	if stats.RemoteErr != nil {
+		stats.Err = stats.RemoteErr
+	} else {
+		stats.Err = stats.ClientErr
+	}
+	return stats
+}
+
+func copyBuffered(dst, src net.Conn) (written int64, readErr, writeErr error) {
+	bufPtr := relayBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer relayBufPool.Put(bufPtr)
+
+	for {
+		nr, rErr := src.Read(buf)
+		if nr > 0 {
+			nw, wErr := writeAllCount(dst, buf[:nr])
+			written += int64(nw)
+			if wErr != nil {
+				return written, rErr, wErr
+			}
+		}
+		if rErr != nil {
+			return written, rErr, nil
 		}
 	}
-	return nil
+}
+
+func writeAllCount(w net.Conn, data []byte) (int, error) {
+	total := 0
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		total += n
+		data = data[n:]
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, net.ErrClosed
+		}
+	}
+	return total, nil
 }
 
 func closeWrite(conn net.Conn) {
@@ -141,4 +235,21 @@ func closeWrite(conn net.Conn) {
 
 func isBenignCloseErr(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed)
+}
+
+func isConnResetErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && errno == syscall.Errno(10054) { // WSAECONNRESET
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "wsaeconnreset") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "forcibly closed")
 }

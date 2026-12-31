@@ -19,6 +19,7 @@ const (
 	SplitTLSRec1AndSNI
 	SplitTLSRecPos1TCPSplit
 	SplitTLSRecMultiSmall
+	SplitTLSRecSNIChop
 )
 
 // StrategySpec describes a ClientHello splitting strategy applied to Discord connections.
@@ -115,6 +116,38 @@ func buildChunks(record []byte, spec StrategySpec) [][]byte {
 			sniMid-TLSHeaderLen,
 			sniEnd-TLSHeaderLen,
 		)
+		if err != nil {
+			return [][]byte{record}
+		}
+		if !spec.SeparateTCP {
+			return [][]byte{bytes.Join(recs, nil)}
+		}
+		return recs
+
+	case SplitTLSRecSNIChop:
+		var recs [][]byte
+		var err error
+		if hasSNI && sniStart > TLSHeaderLen && sniEnd > sniStart {
+			sniStartPayload := sniStart - TLSHeaderLen
+			sniEndPayload := sniEnd - TLSHeaderLen
+			offsets := make([]int, 0, 2+(sniEndPayload-sniStartPayload)/2)
+			if 1 < sniStartPayload {
+				offsets = append(offsets, 1)
+			}
+			offsets = append(offsets, sniStartPayload)
+			for pos := sniStartPayload; sniEndPayload-pos > 4; {
+				if sniEndPayload-pos == 5 {
+					pos += 2
+				} else {
+					pos += 3
+				}
+				offsets = append(offsets, pos)
+			}
+			offsets = append(offsets, sniEndPayload)
+			recs, err = SplitTLSRecords(record, offsets...)
+		} else {
+			recs, err = SplitTLSRecords(record, 1, 4, 7, 10)
+		}
 		if err != nil {
 			return [][]byte{record}
 		}

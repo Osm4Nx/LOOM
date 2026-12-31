@@ -2,6 +2,17 @@
 
 All notable changes to **Loom** are documented in this file.
 
+## [1.1.3] - 2026-12-31
+
+### Added
+- Dual-size TLS probing on `https://updates.discord.com` (`internal/strategy/probe.go`): verifies both a small classic `X25519` (`< 512` bytes, matching Discord's built-in updater) and a large Post-Quantum `X25519MLKEM768` `ClientHello` with full response body reads (`io.Copy(io.Discard, resp.Body)`), plus single-line `strateji probu ozeti` (`rejected=...`) INFO logging.
+- Early-relay delayed DPI RST auto-escalation in `internal/proxy`: tracks `RelayStats` (`RxBytes`, `TxBytes`, `Elapsed`, directional errors) and automatically promotes the active strategy to the next `SeparateTCP: true` tier on `WSAECONNRESET` / `connection reset` occurring within `elapsed < 5s` and `rx_bytes < 64 KB` (with 2-second per-strategy cooldown and `config.json` persistence).
+- Harsh multi-chunk SNI TLS+TCP split tier (`tlsrec_sni_chop_tcp`, `SplitTLSRecSNIChop`) chopping the SNI into 2–4 byte TLS records sent as separate paced (`6ms`) `TCP_NODELAY` segments.
+- Startup `version=1.1.3` log line and expanded proxy WARN diagnostics (`strategy`, `desync`, `ch_len`, `rx_bytes`, `tx_bytes`, `elapsed_ms`).
+
+### Changed
+- Removed `-s -w` symbol-stripping flags from `build.ps1` and GitHub Actions build workflows to reduce browser and Windows Defender SmartScreen false positives.
+
 ## [1.1.2] - 2026-12-30
 
 ### Added

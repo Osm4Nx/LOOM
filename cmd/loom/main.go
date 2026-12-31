@@ -66,6 +66,7 @@ func run() int {
 
 	logger, logPath, closeLog := initLogger(*debugMode, *checkMode || *checkUpdateMode || *updateMode)
 	defer closeLog()
+	logger.Info("Loom baslatildi", "version", version.Version)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -241,6 +242,9 @@ func runLauncher(
 	)
 
 	pxy.EnableEscalation(mgr.Strategies(), func(host string, oldSpec, newSpec proxy.StrategySpec, attempt int) {
+		if pxy.Strategy().Name != newSpec.Name {
+			return
+		}
 		if promoErr := mgr.PromoteStrategy(newSpec); promoErr != nil {
 			logger.Warn("yukseltilen strateji kaydedilemedi", "strategy", newSpec.Name, "err", promoErr)
 		}
@@ -376,8 +380,11 @@ func probeEndpoint(ctx context.Context, proxyURL *url.URL, endpoint string) (int
 	if err != nil {
 		return 0, latency, err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, copyErr := io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
+	if copyErr != nil {
+		return resp.StatusCode, latency, copyErr
+	}
 	return resp.StatusCode, latency, nil
 }
 

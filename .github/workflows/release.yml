@@ -42,7 +42,7 @@ jobs:
           $ver = $env:LOOM_VERSION
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-          go build -trimpath -ldflags="-H=windowsgui -s -w -X loom/internal/version.Version=$ver" -o dist/loom.exe ./cmd/loom
+          go build -trimpath -ldflags="-H=windowsgui" -o dist/loom.exe ./cmd/loom
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $stage = Join-Path $env:RUNNER_TEMP "loom-release-stage"

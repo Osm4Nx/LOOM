@@ -35,5 +35,5 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/loom.exe ./cmd/loom
-          go build -trimpath -ldflags="-s -w" -o dist/loom-cli.exe ./cmd/loom
+          go build -trimpath -ldflags="-H=windowsgui" -o dist/loom.exe ./cmd/loom
+          go build -trimpath -o dist/loom-cli.exe ./cmd/loom

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -134,6 +135,48 @@ func appendUint16(b []byte, v uint16) []byte {
 	var tmp [2]byte
 	binary.BigEndian.PutUint16(tmp[:], v)
 	return append(b, tmp[:]...)
+}
+
+func buildSmallClassicClientHello(sni string) []byte {
+	var exts []byte
+	exts = appendUint16(exts, 0x002b)
+	exts = appendUint16(exts, 3)
+	exts = append(exts, 2, 0x03, 0x04)
+
+	sniBytes := []byte(sni)
+	sniExtLen := 2 + 1 + 2 + len(sniBytes)
+	exts = appendUint16(exts, 0x0000)
+	exts = appendUint16(exts, uint16(sniExtLen))
+	exts = appendUint16(exts, uint16(1+2+len(sniBytes)))
+	exts = append(exts, 0x00)
+	exts = appendUint16(exts, uint16(len(sniBytes)))
+	exts = append(exts, sniBytes...)
+
+	var body []byte
+	body = append(body, 0x03, 0x03)
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 32)
+	body = append(body, make([]byte, 32)...)
+	body = appendUint16(body, 6)
+	body = append(body, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03)
+	body = append(body, 1, 0x00)
+	body = appendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+
+	hs := make([]byte, 4+len(body))
+	hs[0] = TLSHandshakeClientHello
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	rec := make([]byte, TLSHeaderLen+len(hs))
+	rec[0] = TLSRecordHandshake
+	rec[1] = 0x03
+	rec[2] = 0x01
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
+	copy(rec[TLSHeaderLen:], hs)
+	return rec
 }
 
 type chunkedReader struct {
@@ -289,6 +332,58 @@ func TestVodafoneSplitChunksReassembly(t *testing.T) {
 			t.Fatal("payload mismatch after multi-small reassembly")
 		}
 	})
+
+	t.Run("tlsrec_sni_chop_tcp", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rec  []byte
+		}{
+			{name: "pq", rec: orig},
+			{name: "classic", rec: buildSmallClassicClientHello("updates.discord.com")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sniStart, sniEnd, sniName, ok := FindSNIOffset(tc.rec)
+				if !ok {
+					t.Fatal("FindSNIOffset failed")
+				}
+				chunks := buildChunks(tc.rec, StrategySpec{
+					Name:        "tlsrec_sni_chop_tcp",
+					Kind:        SplitTLSRecSNIChop,
+					SeparateTCP: true,
+					InterDelay:  6 * time.Millisecond,
+				})
+				if len(chunks) < 5 {
+					t.Fatalf("expected >= 5 chopped TLS records, got %d", len(chunks))
+				}
+				var payload []byte
+				sniChunkCount := 0
+				off := TLSHeaderLen
+				for i, c := range chunks {
+					if c[0] != TLSRecordHandshake || int(binary.BigEndian.Uint16(c[3:5])) != len(c)-TLSHeaderLen {
+						t.Fatalf("chunk %d is not a valid TLS record", i)
+					}
+					if bytes.Contains(c, []byte(sniName)) {
+						t.Fatalf("chunk %d contains unbroken SNI %q", i, sniName)
+					}
+					pLen := len(c) - TLSHeaderLen
+					if off >= sniStart && off < sniEnd {
+						sniChunkCount++
+						if pLen < 2 || pLen > 4 {
+							t.Fatalf("SNI chunk %d len = %d, want 2..4 bytes", i, pLen)
+						}
+					}
+					off += pLen
+					payload = append(payload, c[TLSHeaderLen:]...)
+				}
+				if sniChunkCount < 3 {
+					t.Fatalf("expected >= 3 SNI chunks, got %d", sniChunkCount)
+				}
+				if !bytes.Equal(payload, tc.rec[TLSHeaderLen:]) {
+					t.Fatal("payload mismatch after sni_chop reassembly")
+				}
+			})
+		}
+	})
 }
 
 func TestReadInitialRecordPassthroughNonTLS(t *testing.T) {
@@ -395,6 +490,7 @@ func TestProxyServerAllStrategiesAndBypassEndToEnd(t *testing.T) {
 		{Name: "tlsrec_1byte_sni_tcp", Kind: SplitTLSRec1AndSNI, SeparateTCP: true, InterDelay: time.Millisecond},
 		{Name: "tlsrec_pos1_tcp_split", Kind: SplitTLSRecPos1TCPSplit, SeparateTCP: true, InterDelay: time.Millisecond},
 		{Name: "tlsrec_multi_small", Kind: SplitTLSRecMultiSmall, SeparateTCP: true, InterDelay: time.Millisecond},
+		{Name: "tlsrec_sni_chop_tcp", Kind: SplitTLSRecSNIChop, SeparateTCP: true, InterDelay: time.Millisecond},
 		{Name: "tcp_split_sni_mid", Kind: SplitTCPSNIMid, SeparateTCP: true, InterDelay: time.Millisecond},
 		{Name: "tcp_split_1byte", Kind: SplitTCPFirstByte, SeparateTCP: true, InterDelay: time.Millisecond},
 		{Name: "tcp_split_2byte_multi", Kind: SplitTCPMulti, SeparateTCP: true, InterDelay: time.Millisecond},
@@ -876,5 +972,391 @@ func TestProxyNoEscalationAfterServerHello(t *testing.T) {
 	}
 	if escCalls.Load() != 0 {
 		t.Fatalf("expected 0 escalations after ServerHello, got %d", escCalls.Load())
+	}
+}
+
+func TestProxyEarlyRelayRSTEscalation(t *testing.T) {
+	cert, pool := generateSelfSignedCert(t, "updates.discord.com")
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+
+	ladder := []StrategySpec{
+		{Name: "tlsrec_sni_mid", Kind: SplitTLSRecSNIMid},
+		{Name: "tlsrec_sni_plus_tcp", Kind: SplitTLSRecSNIMid, SeparateTCP: true, InterDelay: time.Millisecond},
+		{Name: "tlsrec_1byte_sni_tcp", Kind: SplitTLSRec1AndSNI, SeparateTCP: true, InterDelay: time.Millisecond},
+	}
+
+	startRSTAfterBodyServer := func(t *testing.T, contentLen, sendBytes int) (addr string, closeFn func()) {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for {
+				raw, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(rc net.Conn) {
+					tc := tls.Server(rc, tlsCfg)
+					if err := tc.Handshake(); err != nil {
+						_ = rc.Close()
+						return
+					}
+					br := bufio.NewReader(tc)
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil || line == "\r\n" {
+							break
+						}
+					}
+					header := "HTTP/1.1 200 OK\r\nContent-Length: " +
+						strconvItoa(contentLen) + "\r\nConnection: close\r\n\r\n"
+					_, _ = tc.Write([]byte(header))
+					if sendBytes > 0 {
+						_, _ = tc.Write(bytes.Repeat([]byte("A"), sendBytes))
+					}
+					time.Sleep(15 * time.Millisecond)
+					if tcpConn, ok := rc.(*net.TCPConn); ok {
+						_ = tcpConn.SetLinger(0)
+					}
+					_ = rc.Close()
+				}(raw)
+			}
+		}()
+		return ln.Addr().String(), func() { _ = ln.Close() }
+	}
+
+	t.Run("escalates_under_64KB_and_5s", func(t *testing.T) {
+		targetAddr, stopTarget := startRSTAfterBodyServer(t, 32768, 512)
+		defer stopTarget()
+
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+		srv := NewServer(
+			dns.NewResolver(),
+			ladder[0],
+			WithLogger(logger),
+			WithEarlyReadTimeout(time.Second),
+			WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", targetAddr)
+			}),
+		)
+		srv.EnableStartupErrorLog(60*time.Second, 20)
+
+		var escCount atomic.Int32
+		escDone := make(chan struct{}, 1)
+		srv.EnableEscalation(ladder, func(host string, oldSpec, newSpec StrategySpec, attempt int) {
+			escCount.Add(1)
+			select {
+			case escDone <- struct{}{}:
+			default:
+			}
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		proxyAddr, err := srv.Start(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		proxyURL, _ := url.Parse("http://" + proxyAddr)
+		client := &http.Client{
+			Transport: &http.Transport{
+				Proxy:             http.ProxyURL(proxyURL),
+				TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+				DisableKeepAlives: true,
+			},
+			Timeout: 5 * time.Second,
+		}
+
+		resp, err := client.Get("https://updates.discord.com/")
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		if err == nil {
+			t.Fatal("expected truncated/reset response error from early-relay RST")
+		}
+
+		select {
+		case <-escDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for early-relay escalation; logs:\n%s", logBuf.String())
+		}
+		_ = srv.Close()
+
+		if got := srv.Strategy().Name; got != "tlsrec_sni_plus_tcp" {
+			t.Fatalf("active strategy = %q, want tlsrec_sni_plus_tcp", got)
+		}
+		if escCount.Load() != 1 {
+			t.Fatalf("escCount = %d, want 1", escCount.Load())
+		}
+
+		logs := logBuf.String()
+		for _, want := range []string{
+			"early-relay RST sonrasi strateji yukseltildi",
+			"host=updates.discord.com",
+			"old=tlsrec_sni_mid",
+			"new=tlsrec_sni_plus_tcp",
+			"rx_bytes=",
+			"elapsed_ms=",
+			"proxy baglanti uyarisi",
+			"strategy=tlsrec_sni_mid",
+			"desync=true",
+			"ch_len=",
+			"tx_bytes=",
+		} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("expected %q in logs, got:\n%s", want, logs)
+			}
+		}
+	})
+
+	t.Run("no_escalation_at_or_above_64KB", func(t *testing.T) {
+		targetAddr, stopTarget := startRSTAfterBodyServer(t, 131072, 70*1024)
+		defer stopTarget()
+
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+		srv := NewServer(
+			dns.NewResolver(),
+			ladder[0],
+			WithLogger(logger),
+			WithEarlyReadTimeout(time.Second),
+			WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", targetAddr)
+			}),
+		)
+		srv.EnableStartupErrorLog(60*time.Second, 20)
+
+		var escCount atomic.Int32
+		srv.EnableEscalation(ladder, func(host string, oldSpec, newSpec StrategySpec, attempt int) {
+			escCount.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		proxyAddr, err := srv.Start(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		proxyURL, _ := url.Parse("http://" + proxyAddr)
+		client := &http.Client{
+			Transport: &http.Transport{
+				Proxy:             http.ProxyURL(proxyURL),
+				TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+				DisableKeepAlives: true,
+			},
+			Timeout: 5 * time.Second,
+		}
+
+		resp, err := client.Get("https://updates.discord.com/")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		if got := srv.Strategy().Name; got != "tlsrec_sni_mid" {
+			t.Fatalf("strategy unexpectedly escalated after >=64KB transfer: got %q", got)
+		}
+		if escCount.Load() != 0 {
+			t.Fatalf("expected 0 escalations after >=64KB transfer, got %d", escCount.Load())
+		}
+	})
+}
+
+func strconvItoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+type writeRecorderConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (w *writeRecorderConn) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes = append(w.writes, bytes.Clone(p))
+	w.mu.Unlock()
+	return w.Conn.Write(p)
+}
+
+func (w *writeRecorderConn) Snapshot() [][]byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([][]byte, len(w.writes))
+	copy(out, w.writes)
+	return out
+}
+
+type splitFirstWriteConn struct {
+	net.Conn
+	splitOnce sync.Once
+	captured  []byte
+}
+
+func (c *splitFirstWriteConn) Write(p []byte) (int, error) {
+	didSplit := false
+	var firstErr error
+	c.splitOnce.Do(func() {
+		if len(p) > 10 {
+			didSplit = true
+			c.captured = bytes.Clone(p)
+			n1, err1 := c.Conn.Write(p[:4])
+			if err1 != nil {
+				firstErr = err1
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+			n2, err2 := c.Conn.Write(p[4:])
+			if err2 != nil {
+				firstErr = err2
+				return
+			}
+			if n1+n2 != len(p) {
+				firstErr = io.ErrShortWrite
+			}
+		}
+	})
+	if didSplit {
+		if firstErr != nil {
+			return 0, firstErr
+		}
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func TestProxyTwoPartClientHelloFullReadAndDesync(t *testing.T) {
+	tlsAddr, pool, stopTLS := startLocalHTTPSGatewayForProxyTest(t, "updates.discord.com")
+	defer stopTLS()
+
+	var (
+		recMu    sync.Mutex
+		recorder *writeRecorderConn
+	)
+	strat := StrategySpec{
+		Name:        "tlsrec_sni_chop_tcp",
+		Kind:        SplitTLSRecSNIChop,
+		SeparateTCP: true,
+		InterDelay:  2 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := NewServer(
+		dns.NewResolver(),
+		strat,
+		WithDialContext(func(dctx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(dctx, "tcp", tlsAddr)
+			if err != nil {
+				return nil, err
+			}
+			wr := &writeRecorderConn{Conn: raw}
+			recMu.Lock()
+			recorder = wr
+			recMu.Unlock()
+			return wr, nil
+		}),
+	)
+	proxyAddr, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	rawConn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+
+	if _, err := rawConn.Write([]byte("CONNECT updates.discord.com:443 HTTP/1.1\r\nHost: updates.discord.com:443\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(rawConn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("CONNECT response error: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+
+	splitter := &splitFirstWriteConn{Conn: rawConn}
+	tlsClient := tls.Client(splitter, &tls.Config{
+		RootCAs:          pool,
+		ServerName:       "updates.discord.com",
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	})
+	if err := tlsClient.Handshake(); err != nil {
+		t.Fatalf("TLS handshake with two-part ClientHello failed: %v", err)
+	}
+	_, _ = tlsClient.Write([]byte("GET / HTTP/1.1\r\nHost: updates.discord.com\r\nConnection: close\r\n\r\n"))
+	body, _ := io.ReadAll(tlsClient)
+	_ = tlsClient.Close()
+	if !strings.Contains(string(body), "ok") {
+		t.Fatalf("expected HTTP 200 ok body, got %q", string(body))
+	}
+
+	recMu.Lock()
+	wr := recorder
+	recMu.Unlock()
+	if wr == nil {
+		t.Fatal("expected upstream writeRecorderConn to be created")
+	}
+
+	// Extract only the initial ClientHello TLS records written to upstream before subsequent handshake messages.
+	wantPayloadLen := len(splitter.captured) - TLSHeaderLen
+	if wantPayloadLen <= 0 {
+		t.Fatal("expected captured original ClientHello")
+	}
+	writes := wr.Snapshot()
+	var chRecords [][]byte
+	var reassembled []byte
+	for _, w := range writes {
+		if len(reassembled) >= wantPayloadLen {
+			break
+		}
+		if len(w) >= TLSHeaderLen && w[0] == TLSRecordHandshake {
+			if bytes.Contains(w, []byte("updates.discord.com")) {
+				t.Fatalf("desync write still contains unbroken SNI: %x", w)
+			}
+			chRecords = append(chRecords, w)
+			reassembled = append(reassembled, w[TLSHeaderLen:]...)
+			continue
+		}
+		break
+	}
+	if len(chRecords) < 5 {
+		t.Fatalf("expected >= 5 desynced ClientHello writes, got %d", len(chRecords))
+	}
+	if !bytes.Equal(reassembled, splitter.captured[TLSHeaderLen:]) {
+		t.Fatalf("desynced ClientHello payload mismatch: got %d bytes want %d bytes",
+			len(reassembled), wantPayloadLen)
 	}
 }
