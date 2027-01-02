@@ -26,7 +26,8 @@ Loom bunun yerine yalnızca kullanıcı alanında çalışır:
 - Discord'u kendi yerel `--proxy-server=http://127.0.0.1:<PORT>` parametresiyle başlatır; oyun süreçlerine ve Windows'un genel ağ trafiğine dokunmaz.
 - Windows Registry / WinINET sistem proxy ayarlarını ve sistem DNS ayarlarını değiştirmez. DNS çözümlemesini kendi içindeki paralel yarışan DoH sunucularıyla (`1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `8.8.4.4`, `9.9.9.9`, `94.140.14.14`) yapar.
 - İlk TLS `ClientHello` kaydını yalnızca Discord alan adlarında (`discord.com`, `discordapp.com`, `discordapp.net`, `discord.gg`, `discord.media`) böler ve Post-Quantum (~1600-2000+ bayt) tam kayıt okumasını destekler. Ardından `gateway.discord.gg` WebSocket bağlantıları dahil saf `io.Copy` ve TCP Keep-Alive tüneline geçer.
-- Discord güncellendiğinde (`Update.exe` veya `app-1.0.xxxx` değişimi) yeni sürümü tekrar proxy ile açar. Discord kapatıldıktan yaklaşık 6 saniye sonra kendini sonlandırır ve arka planda çalışmaya devam etmez.
+- Discord güncellendiğinde (`Update.exe`, `updater_bootstrap.exe` veya `app-1.0.xxxx` / `phoenix-2.0.xxxx` değişimi) yeni sürümü tekrar proxy ile açar. Discord kapatıldıktan yaklaşık 6 saniye sonra kendini sonlandırır ve arka planda çalışmaya devam etmez.
+- **Discord Phoenix (Rust) desteği:** `%LOCALAPPDATA%\Discord\launcher_settings.toml` içinde `distribution = "phoenix"` seçiliyse en güncel `phoenix-*` istemcisini yalnızca `--proxy-server` parametresiyle (Rust Gateway uyumluluğu için `HTTP_PROXY`/`HTTPS_PROXY` ortam değişkenleri olmadan) başlatır; dosya yoksa veya `"app"` ise klasik Electron istemcisi kullanılır. İstemci içinde klasik ve Phoenix arasında canlı geçiş yapıldığında yeni istemciyi proxy'yi kapatmadan devralır; otomatik modda Phoenix ilk 8 saniyede pencere açmadan hatayla kapanırsa klasik Electron'a geri düşer. İsteğe bağlı `--phoenix` ve `--classic` bayraklarıyla seçim zorlanabilir.
 - Yalnızca Go standart kütüphanesiyle derlenir; harici Go bağımlılığı yoktur.
 
 ## Loom ve GoodbyeDPI karşılaştırması
@@ -43,7 +44,7 @@ Loom bunun yerine yalnızca kullanıcı alanında çalışır:
 
 ## Kurulum
 
-1. [GitHub Releases](https://github.com/Osm4Nx/loom/releases/latest) sayfasından son sürümdeki `Loom-v1.1.0.zip` (veya doğrudan `loom.exe`) dosyasını indirin.
+1. [GitHub Releases](https://github.com/Osm4Nx/loom/releases/latest) sayfasından son sürümdeki `Loom-v1.2.0.zip` (veya doğrudan `loom.exe`) dosyasını indirin.
 2. `.zip` indirdiyseniz içeriği bir klasöre çıkarın (arşiv içinden doğrudan çalıştırmayın) ve `loom.exe` dosyasına çift tıklayın.
 3. İlk açılışta Loom kurulum yapmak isteyip istemediğinizi sorar:
    - **Evet:** `%LOCALAPPDATA%\Loom` klasörüne kurulur, Masaüstü ve Başlat Menüsü'ne `Loom` kısayolu eklenir, Ayarlar'a kaldırma kaydı yazılır ve Discord başlatılır.
@@ -98,16 +99,18 @@ go test -v -count=1 ./...
 Doğrudan Go CLI ile derlemek için:
 
 ```powershell
-go run ./tools/genicon -version 1.1.0
-go build -trimpath -ldflags="-s -w -H=windowsgui -X loom/internal/version.Version=1.1.0" -o dist\loom.exe ./cmd/loom
-go build -trimpath -ldflags="-s -w -X loom/internal/version.Version=1.1.0" -o dist\loom-cli.exe ./cmd/loom
+go run ./tools/genicon -version 1.2.0
+go build -trimpath -ldflags="-H=windowsgui" -o dist\loom.exe ./cmd/loom
+go build -trimpath -o dist\loom-cli.exe ./cmd/loom
 ```
 
 ## Komut satırı bayrakları
 
 | Bayrak | Açıklama |
 | :--- | :--- |
-| `--check` | Discord'u açmadan DoH, çalışan DPI stratejisini ve 3 Discord ucunu (`api/v10/gateway`, `gateway.discord.gg`, `cdn.discordapp.com`) test eder. |
+| `--check` | Discord'u açmadan DoH, çalışan DPI stratejisini ve Discord uç noktalarını (`updates.discord.com` TLS 1.2 dahil) test eder. |
+| `--phoenix` | `launcher_settings.toml` ayarından bağımsız olarak Discord Phoenix (`phoenix-*`) istemcisini başlatır. |
+| `--classic` | `launcher_settings.toml` ayarından bağımsız olarak klasik Electron (`app-*`) istemcisini başlatır. |
 | `--check-update` | GitHub Releases üzerinden yeni sürüm olup olmadığını kontrol eder. |
 | `--update` | Yeni sürüm varsa indirir, SHA256 özetini doğrular ve ikiliyi günceller. |
 | `--no-update` | Bu oturumda arka plan güncelleme kontrolünü devre dışı bırakır. |

@@ -2,6 +2,15 @@
 
 All notable changes to **Loom** are documented in this file.
 
+## [1.2.0] - 2027-01-02
+
+### Added
+- Native user-space support for Discord's Rust/GPUI **Phoenix** client (`%LOCALAPPDATA%\Discord\phoenix-2.0.*`):
+  - Pure-stdlib `ReadLauncherDistribution` parses `launcher_settings.toml` (`distribution = "phoenix"` selects the latest `phoenix-*` `Discord.exe`; missing file or `"app"` keeps classic Electron `app-*`).
+  - Optional `--phoenix` and `--classic` CLI flags for manual override.
+  - Launches Phoenix with `--proxy-server=http://127.0.0.1:<port>` only and explicitly omits `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` environment variables so Phoenix's Rust Gateway WebSocket avoids `400` errors.
+  - Process monitoring recognizes `phoenix-*` binaries and `updater_bootstrap.exe`, tracks live `app` ↔ `phoenix` switches (`distribution_switched` / `client_switch`) without tearing down the local proxy, and automatically falls back to classic Electron in `ClientAuto` mode if Phoenix exits with a non-zero error within 8 seconds without opening a visible window.
+
 ## [1.1.5] - 2026-12-31
 
 ### Added

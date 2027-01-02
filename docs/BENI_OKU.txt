@@ -1,5 +1,5 @@
 ﻿====================================================================
-LOOM (v1.1.5) - KULLANIM REHBERİ
+LOOM (v1.2.0) - KULLANIM REHBERİ
 GitHub: https://github.com/Osm4Nx/loom
 ====================================================================
 
@@ -70,10 +70,15 @@ B) "Uygulama Denetimi ilkesi bu dosyayı engelledi" hatası çıkarsa
 
 4. Adım - Discord Güncellemesi Gelirse
 --------------------------------------
-- Loom, Discord çalışırken arka planda Update.exe çalıştığını veya
-  yeni bir Discord sürümüne (app-1.0.xxxx) geçildiğini otomatik olarak
-  algılar; mevcut güvenli proxy'yi kapatmadan yeni sürümü parametreleriyle
-  kendiliğinden yeniden başlatır.
+- Loom, Discord çalışırken arka planda Update.exe veya updater_bootstrap.exe
+  çalıştığını, yeni bir sürüme (app-1.0.xxxx / phoenix-2.0.xxxx) geçildiğini
+  ya da klasik istemci ile Phoenix (Rust) istemcisi arasında geçiş
+  yapıldığını otomatik algılar; mevcut güvenli proxy'yi kapatmadan yeni
+  istemciyi parametreleriyle kendiliğinden başlatır.
+- Discord Phoenix (Rust) istemcisi seçili değilse (`launcher_settings.toml`
+  yoksa veya `distribution = "app"` ise) varsayılan olarak her zaman
+  klasik Electron istemcisi açılır; otomatik modda Phoenix ilk 8 saniye
+  içinde pencere açmadan hatayla kapanırsa klasik istemciye düşer.
 - Yine de nadiren yükleme ekranında takılı kaldığını görürseniz, sağ alt
   sistem tepsisindeki Discord simgesine sağ tıklayıp "Quit Discord /
   Çıkış" diyerek kapatıp tekrar "Loom" kısayoluna tıklayabilirsiniz.

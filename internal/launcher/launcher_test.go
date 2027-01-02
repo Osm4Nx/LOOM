@@ -815,3 +815,594 @@ func TestBuildLaunchEnvProxyVars(t *testing.T) {
 		t.Fatalf("stale lowercase http_proxy should be stripped")
 	}
 }
+
+func TestFindDiscordTargetPhoenixAndClassic(t *testing.T) {
+	setup := func(t *testing.T, tomlContent string, dirs ...string) string {
+		t.Helper()
+		base := t.TempDir()
+		if tomlContent != "" {
+			if err := os.WriteFile(filepath.Join(base, "launcher_settings.toml"), []byte(tomlContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, d := range dirs {
+			p := filepath.Join(base, d)
+			if err := os.MkdirAll(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if d != "phoenix" {
+				if err := os.WriteFile(filepath.Join(p, "Discord.exe"), []byte("exe"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return base
+	}
+
+	t.Run("distribution_phoenix_picks_highest_phoenix_version", func(t *testing.T) {
+		base := setup(t,
+			"phoenix_retry = \"requested\"\ndistribution = \"phoenix\"\n",
+			"phoenix", "phoenix-2.0.100", "phoenix-2.0.102170", "app-1.0.9275",
+		)
+		got, err := FindDiscordTarget(base, ClientAuto)
+		if err != nil {
+			t.Fatalf("FindDiscordTarget error: %v", err)
+		}
+		if got.ClientKind != ClientKindPhoenix || !got.IsPhoenix() {
+			t.Fatalf("expected phoenix ClientKind, got %+v", got)
+		}
+		if got.Version != "2.0.102170" {
+			t.Fatalf("version = %q, want 2.0.102170", got.Version)
+		}
+		want := filepath.Join(base, "phoenix-2.0.102170", "Discord.exe")
+		if got.Path != want {
+			t.Fatalf("path = %q, want %q", got.Path, want)
+		}
+	})
+
+	t.Run("distribution_app_preserves_classic_electron", func(t *testing.T) {
+		base := setup(t,
+			"distribution = \"app\"\n",
+			"phoenix-2.0.102170", "app-1.0.9059", "app-1.0.9275",
+		)
+		got, err := FindDiscordTarget(base, ClientAuto)
+		if err != nil {
+			t.Fatalf("FindDiscordTarget error: %v", err)
+		}
+		if got.ClientKind != ClientKindElectron || got.IsPhoenix() {
+			t.Fatalf("expected electron ClientKind, got %+v", got)
+		}
+		if got.Version != "1.0.9275" {
+			t.Fatalf("version = %q, want 1.0.9275", got.Version)
+		}
+	})
+
+	t.Run("prefer_phoenix_overrides_distribution_app", func(t *testing.T) {
+		base := setup(t,
+			"distribution = \"app\"\n",
+			"phoenix-2.0.102170", "app-1.0.9275",
+		)
+		got, err := FindDiscordTarget(base, ClientPreferPhoenix)
+		if err != nil {
+			t.Fatalf("FindDiscordTarget(ClientPreferPhoenix) error: %v", err)
+		}
+		if !got.IsPhoenix() || got.Version != "2.0.102170" {
+			t.Fatalf("unexpected phoenix target: %+v", got)
+		}
+	})
+
+	t.Run("prefer_classic_overrides_distribution_phoenix", func(t *testing.T) {
+		base := setup(t,
+			"distribution = \"phoenix\"\n",
+			"phoenix-2.0.102170", "app-1.0.9275",
+		)
+		got, err := FindDiscordTarget(base, ClientPreferClassic)
+		if err != nil {
+			t.Fatalf("FindDiscordTarget(ClientPreferClassic) error: %v", err)
+		}
+		if got.IsPhoenix() || got.ClientKind != ClientKindElectron || got.Version != "1.0.9275" {
+			t.Fatalf("unexpected classic target: %+v", got)
+		}
+	})
+
+	t.Run("distribution_phoenix_falls_back_to_app_if_no_phoenix_dir", func(t *testing.T) {
+		base := setup(t,
+			"distribution = \"phoenix\"\n",
+			"phoenix", "app-1.0.9275",
+		)
+		got, err := FindDiscordTarget(base, ClientAuto)
+		if err != nil {
+			t.Fatalf("FindDiscordTarget fallback error: %v", err)
+		}
+		if got.ClientKind != ClientKindElectron || got.Version != "1.0.9275" {
+			t.Fatalf("unexpected fallback target: %+v", got)
+		}
+	})
+}
+
+func TestPhoenixLaunchArgsAndNoProxyEnv(t *testing.T) {
+	phoenixTarget := LaunchTarget{
+		Path:       `C:\Users\osman\AppData\Local\Discord\phoenix-2.0.102170\Discord.exe`,
+		Version:    "2.0.102170",
+		ClientKind: ClientKindPhoenix,
+	}
+
+	args := BuildLaunchArgs(phoenixTarget, "127.0.0.1:54321")
+	wantArgs := []string{"--proxy-server=http://127.0.0.1:54321"}
+	if !reflect.DeepEqual(args, wantArgs) {
+		t.Fatalf("Phoenix BuildLaunchArgs = %v, want %v", args, wantArgs)
+	}
+
+	baseEnv := []string{
+		"PATH=C:\\Windows\\System32",
+		"HTTP_PROXY=http://old:1234",
+		"https_proxy=http://old:1234",
+		"ALL_PROXY=socks5://old:1080",
+		"NO_PROXY=*",
+		"LOCALAPPDATA=C:\\Users\\osman\\AppData\\Local",
+	}
+	phoenixEnv := BuildLaunchEnvForTarget(phoenixTarget, baseEnv, "127.0.0.1:54321")
+	for _, entry := range phoenixEnv {
+		k, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(k) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			t.Fatalf("Phoenix env must not contain %s: %q", k, entry)
+		}
+	}
+	if len(phoenixEnv) != 2 {
+		t.Fatalf("expected only base non-proxy vars preserved, got %v", phoenixEnv)
+	}
+
+	electronTarget := LaunchTarget{
+		Path:       `C:\Users\osman\AppData\Local\Discord\app-1.0.9275\Discord.exe`,
+		Version:    "1.0.9275",
+		ClientKind: ClientKindElectron,
+	}
+	electronEnv := BuildLaunchEnvForTarget(electronTarget, baseEnv, "127.0.0.1:54321")
+	joined := strings.Join(electronEnv, "\n")
+	if !strings.Contains(joined, "HTTP_PROXY=http://127.0.0.1:54321") || !strings.Contains(joined, "HTTPS_PROXY=http://127.0.0.1:54321") {
+		t.Fatalf("Electron env missing proxy vars: %v", electronEnv)
+	}
+}
+
+func TestMonitorAndRecoverClientSwitchElectronPhoenix(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "Discord")
+	appExe := filepath.Join(base, "app-1.0.9275", "Discord.exe")
+	phoenixExe := filepath.Join(base, "phoenix-2.0.102170", "Discord.exe")
+	for _, p := range []string{appExe, phoenixExe} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("exe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if !isAppDiscordPath(appExe) || !isAppDiscordPath(phoenixExe) {
+		t.Fatalf("isAppDiscordPath must recognize both app-* and phoenix-* paths")
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	electronTarget := LaunchTarget{Path: appExe, Version: "1.0.9275", ClientKind: ClientKindElectron}
+	phoenixTarget := LaunchTarget{Path: phoenixExe, Version: "2.0.102170", ClientKind: ClientKindPhoenix}
+
+	dist := "app"
+	poll := 0
+	var launched []LaunchTarget
+	var reasons []string
+
+	err := MonitorAndRecover(context.Background(), electronTarget, RecoveryConfig{
+		PollInterval:      time.Millisecond,
+		StartupGrace:      2 * time.Second,
+		EmptyChecksToExit: 3,
+		RecoveryCooldown:  15 * time.Second,
+		MaxRecoveries:     3,
+		Now:               clock,
+	}, RecoveryHooks{
+		InspectProcesses: func() (ProcessSnapshot, error) {
+			poll++
+			mu.Lock()
+			now = now.Add(time.Second)
+			mu.Unlock()
+			switch {
+			case poll == 1:
+				return ProcessSnapshot{
+					Discord: []RunningProcess{{PID: 10, ImagePath: appExe}},
+				}, nil
+			case poll == 2:
+				// User clicked "Switch to Phoenix" -> Electron closed and launcher_settings.toml switched to phoenix.
+				dist = "phoenix"
+				return ProcessSnapshot{}, nil
+			case poll <= 4:
+				return ProcessSnapshot{
+					Discord: []RunningProcess{{PID: 20, ImagePath: phoenixExe}},
+				}, nil
+			case poll == 5:
+				// Switch back to Electron via unproxied app-* process appearing.
+				dist = "app"
+				return ProcessSnapshot{
+					Discord: []RunningProcess{{PID: 30, ImagePath: appExe}},
+				}, nil
+			case poll <= 7:
+				return ProcessSnapshot{
+					Discord: []RunningProcess{{PID: 40, ImagePath: appExe}},
+				}, nil
+			default:
+				return ProcessSnapshot{}, nil
+			}
+		},
+		ReadDistribution: func() string { return dist },
+		DiscoverDiscord: func() (LaunchTarget, error) {
+			if dist == "phoenix" {
+				return phoenixTarget, nil
+			}
+			return electronTarget, nil
+		},
+		DiscoverForSwitch: func() (LaunchTarget, error) {
+			if dist == "phoenix" {
+				return phoenixTarget, nil
+			}
+			return electronTarget, nil
+		},
+		CloseDiscord: func(context.Context) error { return nil },
+		LaunchDiscord: func(t LaunchTarget) error {
+			launched = append(launched, t)
+			return nil
+		},
+		OnRecovered: func(reason string, oldT, newT LaunchTarget, attempt int) {
+			reasons = append(reasons, reason)
+		},
+	})
+	if err != nil {
+		t.Fatalf("MonitorAndRecover unexpected error: %v", err)
+	}
+	if len(launched) != 2 {
+		t.Fatalf("expected 2 switch recoveries (electron->phoenix, phoenix->electron), got %d (%+v)", len(launched), launched)
+	}
+	if !launched[0].IsPhoenix() || launched[1].IsPhoenix() {
+		t.Fatalf("unexpected launch sequence: %+v", launched)
+	}
+	if reasons[0] != "distribution_switched" || reasons[1] != "distribution_switched" {
+		t.Fatalf("unexpected recovery reasons: %v", reasons)
+	}
+}
+
+func TestInspectProcessesIncludesUpdaterBootstrap(t *testing.T) {
+	discordDir := `C:\Users\Anıl\AppData\Local\Discord`
+	entries := []processEntryInfo{
+		{PID: 100, ParentPID: 10, ExeName: "Discord.exe"},
+		{PID: 101, ParentPID: 100, ExeName: "updater_bootstrap.exe"},
+		{PID: 102, ParentPID: 1, ExeName: "Update.exe"},
+		{PID: 999, ParentPID: 1, ExeName: "updater_bootstrap.exe"}, // Outside Discord dir; must be ignored.
+	}
+	paths := map[uint32]string{
+		100: discordDir + `\app-1.0.9275\Discord.exe`,
+		101: discordDir + `\updater_bootstrap.exe`,
+		102: discordDir + `\Update.exe`,
+		999: `C:\OtherApp\updater_bootstrap.exe`,
+	}
+
+	snap := inspectProcessesFromEntries(discordDir, entries, func(pid uint32) string {
+		return paths[pid]
+	})
+
+	if len(snap.Discord) != 1 || snap.Discord[0].PID != 100 {
+		t.Fatalf("unexpected Discord snapshot: %+v", snap.Discord)
+	}
+	if len(snap.Updaters) != 2 || snap.Updaters[0].PID != 101 || snap.Updaters[1].PID != 102 {
+		t.Fatalf("expected updater_bootstrap.exe and Update.exe inside Discord dir, got %+v", snap.Updaters)
+	}
+}
+
+func TestMonitorAndRecoverUpdaterBootstrapSwitchNoDuplicate(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "Discord")
+	appExe := filepath.Join(base, "app-1.0.9275", "Discord.exe")
+	phoenixExe := filepath.Join(base, "phoenix-2.0.102170", "Discord.exe")
+	bootstrapExe := filepath.Join(base, "updater_bootstrap.exe")
+	for _, p := range []string{appExe, phoenixExe, bootstrapExe} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("bin"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	electronTarget := LaunchTarget{Path: appExe, Version: "1.0.9275", ClientKind: ClientKindElectron}
+	phoenixTarget := LaunchTarget{Path: phoenixExe, Version: "2.0.102170", ClientKind: ClientKindPhoenix}
+
+	dist := "app"
+	poll := 0
+	var launched []LaunchTarget
+
+	err := MonitorAndRecover(context.Background(), electronTarget, RecoveryConfig{
+		PollInterval:      time.Millisecond,
+		StartupGrace:      2 * time.Second,
+		EmptyChecksToExit: 3,
+		PostUpdateSettle:  2 * time.Second,
+		RecoveryCooldown:  15 * time.Second,
+		MaxRecoveries:     3,
+		Now:               clock,
+	}, RecoveryHooks{
+		InspectProcesses: func() (ProcessSnapshot, error) {
+			poll++
+			mu.Lock()
+			now = now.Add(time.Second)
+			mu.Unlock()
+			switch {
+			case poll == 1:
+				return ProcessSnapshot{
+					Discord: []RunningProcess{{PID: 10, ImagePath: appExe}},
+				}, nil
+			case poll <= 3:
+				// updater_bootstrap.exe runs while Electron exits and launcher_settings.toml stays "app" until poll 4.
+				return ProcessSnapshot{
+					Updaters: []RunningProcess{{PID: 11, ImagePath: bootstrapExe}},
+				}, nil
+			case poll <= 6:
+				// updater_bootstrap.exe exited, launcher_settings.toml is now "phoenix", Phoenix hasn't spawned yet.
+				dist = "phoenix"
+				return ProcessSnapshot{}, nil
+			case poll == 7:
+				return ProcessSnapshot{
+					Discord: []RunningProcess{{PID: 20, ImagePath: phoenixExe}},
+				}, nil
+			default:
+				return ProcessSnapshot{}, nil
+			}
+		},
+		ReadDistribution: func() string { return dist },
+		DiscoverDiscord: func() (LaunchTarget, error) {
+			if dist == "phoenix" {
+				return phoenixTarget, nil
+			}
+			return electronTarget, nil
+		},
+		DiscoverForSwitch: func() (LaunchTarget, error) {
+			if dist == "phoenix" {
+				return phoenixTarget, nil
+			}
+			return electronTarget, nil
+		},
+		CloseDiscord: func(context.Context) error { return nil },
+		LaunchDiscord: func(t LaunchTarget) error {
+			launched = append(launched, t)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("MonitorAndRecover error: %v", err)
+	}
+	if len(launched) != 1 || !launched[0].IsPhoenix() {
+		t.Fatalf("expected exactly 1 recovery launching Phoenix without duplicate, got %+v", launched)
+	}
+}
+
+func TestMonitorAndRecoverPhoenixEarlyExitFallback(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "Discord")
+	appExe := filepath.Join(base, "app-1.0.9275", "Discord.exe")
+	phoenixExe := filepath.Join(base, "phoenix-2.0.102170", "Discord.exe")
+	for _, p := range []string{appExe, phoenixExe} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("exe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	phoenixTarget := LaunchTarget{Path: phoenixExe, Version: "2.0.102170", ClientKind: ClientKindPhoenix}
+	electronTarget := LaunchTarget{Path: appExe, Version: "1.0.9275", ClientKind: ClientKindElectron}
+
+	t.Run("client_auto_falls_back_to_electron_on_fast_error_exit", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		var mu sync.Mutex
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+		earlyExitCh := make(chan EarlyExitEvent, 1)
+		earlyExitCh <- EarlyExitEvent{
+			Target:   phoenixTarget,
+			ExitCode: 1,
+			Err:      errors.New("exit status 1"),
+			Elapsed:  2 * time.Second,
+		}
+
+		var launched []LaunchTarget
+		var reasons []string
+		poll := 0
+
+		err := MonitorAndRecover(context.Background(), phoenixTarget, RecoveryConfig{
+			PollInterval:          5 * time.Millisecond,
+			StartupGrace:          10 * time.Second,
+			EmptyChecksToExit:     3,
+			PhoenixFallbackWindow: 8 * time.Second,
+			Now:                   clock,
+		}, RecoveryHooks{
+			Logger:               logger,
+			AllowPhoenixFallback: true,
+			EarlyExit:            earlyExitCh,
+			ReadDistribution:     func() string { return "phoenix" },
+			InspectWindows: func() (WindowStats, error) {
+				return WindowStats{VisibleWindows: 0}, nil
+			},
+			DiscoverClassic: func() (LaunchTarget, error) {
+				return electronTarget, nil
+			},
+			DiscoverDiscord: func() (LaunchTarget, error) {
+				return phoenixTarget, nil
+			},
+			CloseDiscord: func(context.Context) error { return nil },
+			LaunchDiscord: func(tgt LaunchTarget) error {
+				launched = append(launched, tgt)
+				return nil
+			},
+			OnRecovered: func(reason string, oldT, newT LaunchTarget, attempt int) {
+				reasons = append(reasons, reason)
+			},
+			InspectProcesses: func() (ProcessSnapshot, error) {
+				poll++
+				mu.Lock()
+				now = now.Add(2 * time.Second)
+				mu.Unlock()
+				if poll <= 2 {
+					return ProcessSnapshot{
+						Discord: []RunningProcess{{PID: 200, ImagePath: appExe}},
+					}, nil
+				}
+				return ProcessSnapshot{}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("MonitorAndRecover error: %v", err)
+		}
+		if len(launched) != 1 || launched[0].ClientKind != ClientKindElectron {
+			t.Fatalf("expected single fallback launch of classic Electron, got %+v", launched)
+		}
+		if len(reasons) != 1 || reasons[0] != "phoenix_early_exit_fallback" {
+			t.Fatalf("unexpected recovery reasons: %v", reasons)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, "Phoenix erken ve hatali sonlandi") || !strings.Contains(logs, "level=WARN") {
+			t.Fatalf("expected fallback WARN log, got:\n%s", logs)
+		}
+	})
+
+	t.Run("forced_phoenix_does_not_fallback", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		var mu sync.Mutex
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		earlyExitCh := make(chan EarlyExitEvent, 1)
+		earlyExitCh <- EarlyExitEvent{
+			Target:   phoenixTarget,
+			ExitCode: 1,
+			Err:      errors.New("exit status 1"),
+			Elapsed:  2 * time.Second,
+		}
+
+		var launched []LaunchTarget
+		err := MonitorAndRecover(context.Background(), phoenixTarget, RecoveryConfig{
+			PollInterval:          5 * time.Millisecond,
+			StartupGrace:          2 * time.Second,
+			EmptyChecksToExit:     3,
+			PhoenixFallbackWindow: 8 * time.Second,
+			Now:                   clock,
+		}, RecoveryHooks{
+			AllowPhoenixFallback: false,
+			EarlyExit:            earlyExitCh,
+			InspectWindows:       func() (WindowStats, error) { return WindowStats{}, nil },
+			DiscoverClassic:      func() (LaunchTarget, error) { return electronTarget, nil },
+			LaunchDiscord: func(tgt LaunchTarget) error {
+				launched = append(launched, tgt)
+				return nil
+			},
+			InspectProcesses: func() (ProcessSnapshot, error) {
+				mu.Lock()
+				now = now.Add(2 * time.Second)
+				mu.Unlock()
+				return ProcessSnapshot{}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("MonitorAndRecover error: %v", err)
+		}
+		if len(launched) != 0 {
+			t.Fatalf("expected no fallback when AllowPhoenixFallback=false, got %+v", launched)
+		}
+	})
+
+	t.Run("visible_window_or_clean_or_late_exit_does_not_fallback", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			ev      EarlyExitEvent
+			windows WindowStats
+		}{
+			{
+				name:    "visible_window",
+				ev:      EarlyExitEvent{Target: phoenixTarget, ExitCode: 1, Elapsed: 2 * time.Second},
+				windows: WindowStats{VisibleWindows: 1},
+			},
+			{
+				name:    "clean_exit",
+				ev:      EarlyExitEvent{Target: phoenixTarget, ExitCode: 0, Elapsed: 2 * time.Second},
+				windows: WindowStats{VisibleWindows: 0},
+			},
+			{
+				name:    "late_exit",
+				ev:      EarlyExitEvent{Target: phoenixTarget, ExitCode: 1, Elapsed: 9 * time.Second},
+				windows: WindowStats{VisibleWindows: 0},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				now := time.Unix(1_700_000_000, 0)
+				var mu sync.Mutex
+				clock := func() time.Time {
+					mu.Lock()
+					defer mu.Unlock()
+					return now
+				}
+
+				earlyExitCh := make(chan EarlyExitEvent, 1)
+				earlyExitCh <- tc.ev
+
+				var launched []LaunchTarget
+				err := MonitorAndRecover(context.Background(), phoenixTarget, RecoveryConfig{
+					PollInterval:          5 * time.Millisecond,
+					StartupGrace:          2 * time.Second,
+					EmptyChecksToExit:     3,
+					PhoenixFallbackWindow: 8 * time.Second,
+					Now:                   clock,
+				}, RecoveryHooks{
+					AllowPhoenixFallback: true,
+					EarlyExit:            earlyExitCh,
+					InspectWindows:       func() (WindowStats, error) { return tc.windows, nil },
+					DiscoverClassic:      func() (LaunchTarget, error) { return electronTarget, nil },
+					LaunchDiscord: func(tgt LaunchTarget) error {
+						launched = append(launched, tgt)
+						return nil
+					},
+					InspectProcesses: func() (ProcessSnapshot, error) {
+						mu.Lock()
+						now = now.Add(2 * time.Second)
+						mu.Unlock()
+						return ProcessSnapshot{}, nil
+					},
+				})
+				if err != nil {
+					t.Fatalf("MonitorAndRecover error: %v", err)
+				}
+				if len(launched) != 0 {
+					t.Fatalf("expected no fallback for %s, got %+v", tc.name, launched)
+				}
+			})
+		}
+	})
+}

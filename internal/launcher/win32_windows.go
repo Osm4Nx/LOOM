@@ -127,9 +127,14 @@ type processEntryInfo struct {
 	ExeName   string
 }
 
-// InspectDiscordProcesses enumerates running Discord.exe and Discord-scoped Update.exe
-// processes along with their executable paths using unprivileged CreateToolhelp32Snapshot
-// and QueryFullProcessImageNameW (no ReadProcessMemory / PROCESS_VM_READ).
+func isUpdaterExeName(exeName string) bool {
+	return strings.EqualFold(exeName, "Update.exe") ||
+		strings.EqualFold(exeName, "updater_bootstrap.exe")
+}
+
+// InspectDiscordProcesses enumerates running Discord.exe and Discord-scoped updater
+// processes (Update.exe, updater_bootstrap.exe) along with their executable paths using
+// unprivileged CreateToolhelp32Snapshot and QueryFullProcessImageNameW (no ReadProcessMemory).
 func InspectDiscordProcesses(discordDir string) (ProcessSnapshot, error) {
 	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -149,7 +154,7 @@ func InspectDiscordProcesses(discordDir string) (ProcessSnapshot, error) {
 	var entries []processEntryInfo
 	for {
 		exeName := syscall.UTF16ToString(entry.ExeFile[:])
-		if strings.EqualFold(exeName, "Discord.exe") || strings.EqualFold(exeName, "Update.exe") {
+		if strings.EqualFold(exeName, "Discord.exe") || isUpdaterExeName(exeName) {
 			entries = append(entries, processEntryInfo{
 				PID:       entry.ProcessID,
 				ParentPID: entry.ParentProcessID,
@@ -192,7 +197,7 @@ func inspectProcessesFromEntries(
 	}
 
 	for _, e := range entries {
-		if !strings.EqualFold(e.ExeName, "Update.exe") {
+		if !isUpdaterExeName(e.ExeName) {
 			continue
 		}
 		imgPath := ""
@@ -272,7 +277,19 @@ func isAppDiscordPath(p string) bool {
 		return false
 	}
 	parent := strings.ToLower(filepath.Base(filepath.Dir(p)))
-	return strings.HasPrefix(parent, "app-")
+	return strings.HasPrefix(parent, "app-") || strings.HasPrefix(parent, "phoenix-")
+}
+
+func discordClientKindFromPath(p string) string {
+	parent := strings.ToLower(filepath.Base(filepath.Dir(p)))
+	switch {
+	case strings.HasPrefix(parent, "phoenix-"):
+		return ClientKindPhoenix
+	case strings.HasPrefix(parent, "app-"):
+		return ClientKindElectron
+	default:
+		return ""
+	}
 }
 
 // FindDiscordProcesses enumerates running Discord.exe and Discord-scoped Update.exe PIDs

@@ -10,14 +10,36 @@ import (
 	"strings"
 )
 
-// ErrDiscordNotFound indicates neither app-*\Discord.exe nor Update.exe could be located.
+const (
+	// ClientKindElectron identifies the classic Electron Discord client (app-* / Update.exe).
+	ClientKindElectron = "electron"
+	// ClientKindPhoenix identifies the Rust/GPUI Discord Phoenix client (phoenix-*).
+	ClientKindPhoenix = "phoenix"
+)
+
+// ClientPreference selects which Discord client distribution Loom should target.
+type ClientPreference int
+
+const (
+	ClientAuto ClientPreference = iota
+	ClientPreferPhoenix
+	ClientPreferClassic
+)
+
+// ErrDiscordNotFound indicates neither app-*\Discord.exe, phoenix-*\Discord.exe, nor Update.exe could be located.
 var ErrDiscordNotFound = errors.New("launcher: Discord installation not found")
 
 // LaunchTarget describes the resolved executable to start Discord.
 type LaunchTarget struct {
-	Path      string
-	IsUpdater bool
-	Version   string
+	Path       string
+	IsUpdater  bool
+	Version    string
+	ClientKind string
+}
+
+// IsPhoenix reports whether the launch target uses Discord's Rust/GPUI Phoenix binary.
+func (t LaunchTarget) IsPhoenix() bool {
+	return t.ClientKind == ClientKindPhoenix
 }
 
 // DefaultDiscordDir returns %LOCALAPPDATA%\Discord.
@@ -29,27 +51,126 @@ func DefaultDiscordDir() (string, error) {
 	return filepath.Join(localAppData, "Discord"), nil
 }
 
-// FindDiscordBinary scans baseDir for app-*\Discord.exe ordered numerically by semver,
-// falling back to Update.exe only when no app-* binary is present.
+// ReadLauncherDistribution parses %LOCALAPPDATA%\Discord\launcher_settings.toml
+// and returns the lowercased top-level "distribution" value (e.g. "phoenix" or "app"),
+// or "" if the file is missing or does not specify a distribution.
+func ReadLauncherDistribution(baseDir string) string {
+	data, err := os.ReadFile(filepath.Join(baseDir, "launcher_settings.toml"))
+	if err != nil {
+		return ""
+	}
+	content := strings.TrimPrefix(string(data), "\xEF\xBB\xBF")
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			break
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(k), "distribution") {
+			continue
+		}
+		return strings.ToLower(parseTOMLStringValue(v))
+	}
+	return ""
+}
+
+func parseTOMLStringValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') {
+		q := s[0]
+		if end := strings.IndexByte(s[1:], q); end >= 0 {
+			return strings.TrimSpace(s[1 : 1+end])
+		}
+	}
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+// FindDiscordBinary scans baseDir according to launcher_settings.toml (ClientAuto).
 func FindDiscordBinary(baseDir string) (LaunchTarget, error) {
+	return FindDiscordTarget(baseDir, ClientAuto)
+}
+
+// FindDiscordTarget resolves the Discord executable in baseDir honoring pref
+// (or launcher_settings.toml distribution when pref is ClientAuto).
+func FindDiscordTarget(baseDir string, pref ClientPreference) (LaunchTarget, error) {
+	if _, err := os.ReadDir(baseDir); err != nil {
+		return LaunchTarget{}, fmt.Errorf("%w: %v", ErrDiscordNotFound, err)
+	}
+
+	switch pref {
+	case ClientPreferPhoenix:
+		if t, ok := findLatestVersionedBinary(baseDir, "phoenix-", ClientKindPhoenix); ok {
+			return t, nil
+		}
+		return LaunchTarget{}, fmt.Errorf("%w: phoenix-* bulunamadi", ErrDiscordNotFound)
+
+	case ClientPreferClassic:
+		if t, ok := findLatestVersionedBinary(baseDir, "app-", ClientKindElectron); ok {
+			return t, nil
+		}
+		if t, ok := findUpdaterFallback(baseDir); ok {
+			return t, nil
+		}
+		return LaunchTarget{}, ErrDiscordNotFound
+
+	case ClientAuto:
+		fallthrough
+	default:
+		dist := ReadLauncherDistribution(baseDir)
+		if dist == ClientKindPhoenix {
+			if t, ok := findLatestVersionedBinary(baseDir, "phoenix-", ClientKindPhoenix); ok {
+				return t, nil
+			}
+			if t, ok := findLatestVersionedBinary(baseDir, "app-", ClientKindElectron); ok {
+				return t, nil
+			}
+			if t, ok := findUpdaterFallback(baseDir); ok {
+				return t, nil
+			}
+			return LaunchTarget{}, ErrDiscordNotFound
+		}
+
+		if t, ok := findLatestVersionedBinary(baseDir, "app-", ClientKindElectron); ok {
+			return t, nil
+		}
+		if t, ok := findUpdaterFallback(baseDir); ok {
+			return t, nil
+		}
+		if t, ok := findLatestVersionedBinary(baseDir, "phoenix-", ClientKindPhoenix); ok {
+			return t, nil
+		}
+		return LaunchTarget{}, ErrDiscordNotFound
+	}
+}
+
+func findLatestVersionedBinary(baseDir, prefix, clientKind string) (LaunchTarget, bool) {
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
-		return LaunchTarget{}, fmt.Errorf("%w: %v", ErrDiscordNotFound, err)
+		return LaunchTarget{}, false
 	}
 
 	var best LaunchTarget
 	var bestVer []int
-	foundApp := false
+	found := false
 
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(strings.ToLower(name), "app-") {
+		if !strings.HasPrefix(strings.ToLower(name), prefix) {
 			continue
 		}
-		verStr := name[4:]
+		verStr := name[len(prefix):]
 		verNums, ok := parseVersion(verStr)
 		if !ok {
 			continue
@@ -61,37 +182,41 @@ func FindDiscordBinary(baseDir string) (LaunchTarget, error) {
 			continue
 		}
 
-		if !foundApp || compareVersions(verNums, bestVer) > 0 {
-			foundApp = true
+		if !found || compareVersions(verNums, bestVer) > 0 {
+			found = true
 			bestVer = verNums
 			best = LaunchTarget{
-				Path:      exePath,
-				IsUpdater: false,
-				Version:   verStr,
+				Path:       exePath,
+				IsUpdater:  false,
+				Version:    verStr,
+				ClientKind: clientKind,
 			}
 		}
 	}
 
-	if foundApp {
-		return best, nil
-	}
+	return best, found
+}
 
+func findUpdaterFallback(baseDir string) (LaunchTarget, bool) {
 	updaterPath := filepath.Join(baseDir, "Update.exe")
 	if info, err := os.Stat(updaterPath); err == nil && !info.IsDir() {
 		return LaunchTarget{
-			Path:      updaterPath,
-			IsUpdater: true,
-		}, nil
+			Path:       updaterPath,
+			IsUpdater:  true,
+			ClientKind: ClientKindElectron,
+		}, true
 	}
-
-	return LaunchTarget{}, ErrDiscordNotFound
+	return LaunchTarget{}, false
 }
 
 // BuildLaunchArgs constructs process arguments so only Discord routes via the local proxy.
 func BuildLaunchArgs(target LaunchTarget, proxyAddr string) []string {
 	proxyFlag := "--proxy-server=http://" + proxyAddr
-	bypassFlag := "--proxy-bypass-list=<-loopback>"
+	if target.IsPhoenix() {
+		return []string{proxyFlag}
+	}
 
+	bypassFlag := "--proxy-bypass-list=<-loopback>"
 	if target.IsUpdater {
 		return []string{
 			"--processStart",
@@ -102,12 +227,19 @@ func BuildLaunchArgs(target LaunchTarget, proxyAddr string) []string {
 	return []string{proxyFlag, bypassFlag}
 }
 
-// BuildLaunchEnv preserves baseEnv while stripping any existing proxy variables
-// and injecting HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY scoped strictly
-// to the launched Discord child process (and its updater subprocesses).
-func BuildLaunchEnv(baseEnv []string, proxyAddr string) []string {
-	proxyURL := "http://" + proxyAddr
-	out := make([]string, 0, len(baseEnv)+4)
+// BuildLaunchEnvForTarget returns the child environment for target.
+// For Phoenix (Rust/GPUI), HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY are stripped and NOT injected,
+// avoiding Rust gateway WebSocket 400 errors while still using --proxy-server.
+// For Electron, BuildLaunchEnv injects child-scoped proxy variables.
+func BuildLaunchEnvForTarget(target LaunchTarget, baseEnv []string, proxyAddr string) []string {
+	if target.IsPhoenix() {
+		return stripProxyEnv(baseEnv)
+	}
+	return BuildLaunchEnv(baseEnv, proxyAddr)
+}
+
+func stripProxyEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv))
 	for _, entry := range baseEnv {
 		key, _, hasEq := strings.Cut(entry, "=")
 		if !hasEq {
@@ -119,6 +251,17 @@ func BuildLaunchEnv(baseEnv []string, proxyAddr string) []string {
 		}
 		out = append(out, entry)
 	}
+	return out
+}
+
+// BuildLaunchEnv preserves baseEnv while stripping any existing proxy variables
+// and injecting HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY scoped strictly
+// to the launched Discord child process (and its updater subprocesses).
+func BuildLaunchEnv(baseEnv []string, proxyAddr string) []string {
+	proxyURL := "http://" + proxyAddr
+	stripped := stripProxyEnv(baseEnv)
+	out := make([]string, 0, len(stripped)+4)
+	out = append(out, stripped...)
 	out = append(out,
 		"HTTP_PROXY="+proxyURL,
 		"HTTPS_PROXY="+proxyURL,
@@ -129,7 +272,7 @@ func BuildLaunchEnv(baseEnv []string, proxyAddr string) []string {
 }
 
 // LaunchDiscord starts target asynchronously with an explicitly visible window,
-// proxy CLI flags, and child-scoped proxy environment variables.
+// proxy CLI flags, and target-appropriate child-scoped environment variables.
 func LaunchDiscord(target LaunchTarget, proxyAddr string) (*os.Process, error) {
 	return LaunchDiscordWithExitHook(target, proxyAddr, nil)
 }
@@ -144,7 +287,7 @@ func LaunchDiscordWithExitHook(
 	args := BuildLaunchArgs(target, proxyAddr)
 	cmd := exec.Command(target.Path, args...)
 	cmd.Dir = filepath.Dir(target.Path)
-	cmd.Env = BuildLaunchEnv(os.Environ(), proxyAddr)
+	cmd.Env = BuildLaunchEnvForTarget(target, os.Environ(), proxyAddr)
 	configureVisibleProcess(cmd)
 
 	if err := cmd.Start(); err != nil {

@@ -63,7 +63,22 @@ func run() int {
 	checkUpdateMode := flag.Bool("check-update", false, "GitHub Releases uzerinden yeni surum kontrolu yap")
 	updateMode := flag.Bool("update", false, "Yeni surum varsa indir, SHA256 dogrula ve guncelle")
 	noUpdate := flag.Bool("no-update", false, "Arka plan otomatik guncelleme kontrolunu devre disi birak")
+	phoenixMode := flag.Bool("phoenix", false, "Discord Phoenix istemcisini (phoenix-*) zorla baslat")
+	classicMode := flag.Bool("classic", false, "Klasik Electron Discord istemcisini (app-*) zorla baslat")
 	flag.Parse()
+
+	if *phoenixMode && *classicMode {
+		fmt.Fprintln(os.Stderr, "[HATA] --phoenix ve --classic bayraklari ayni anda kullanilamaz.")
+		return 1
+	}
+
+	clientPref := launcher.ClientAuto
+	switch {
+	case *phoenixMode:
+		clientPref = launcher.ClientPreferPhoenix
+	case *classicMode:
+		clientPref = launcher.ClientPreferClassic
+	}
 
 	if *installMode {
 		return runInstall(*debugMode)
@@ -89,7 +104,7 @@ func run() int {
 		return runCheck(ctx, logger, logPath)
 	}
 
-	return runLauncher(ctx, logger, logPath, closeLog, *noRestart, *portableMode, *debugMode, *noUpdate)
+	return runLauncher(ctx, logger, logPath, closeLog, *noRestart, *portableMode, *debugMode, *noUpdate, clientPref)
 }
 
 func runInstall(debug bool) int {
@@ -144,12 +159,13 @@ func runLauncher(
 	portable bool,
 	debug bool,
 	noUpdate bool,
+	clientPref launcher.ClientPreference,
 ) int {
-	if !portable {
+	if !portable && clientPref == launcher.ClientAuto {
 		status, installedExe, statusErr := installer.CheckInstallStatus()
 		if statusErr == nil && status == installer.StatusInstalledNewer {
 			logger.Info("kurulu Loom surumu daha yeni veya ayni; kurulu konumdan baslatiliyor", "exe", installedExe)
-			forwardArgs := buildForwardArgs(debug, noRestart, noUpdate)
+			forwardArgs := buildForwardArgs(debug, noRestart, noUpdate, clientPref)
 			closeLog()
 			if err := installer.LaunchInstalled(installedExe, forwardArgs...); err != nil {
 				launcher.ShowErrorWithLogOption("Loom - Başlatma Hatası",
@@ -182,7 +198,7 @@ func runLauncher(
 					return 1
 				}
 				logger.Info("kurulum tamamlandi, kurulu konumdan baslatiliyor", "exe", installedExe)
-				forwardArgs := buildForwardArgs(debug, noRestart, noUpdate)
+				forwardArgs := buildForwardArgs(debug, noRestart, noUpdate, clientPref)
 				closeLog()
 				if err := installer.LaunchInstalled(installedExe, forwardArgs...); err != nil {
 					launcher.ShowErrorWithLogOption("Loom - Başlatma Hatası",
@@ -220,14 +236,19 @@ func runLauncher(
 		return 1
 	}
 
-	target, err := launcher.FindDiscordBinary(discordDir)
+	target, err := launcher.FindDiscordTarget(discordDir, clientPref)
 	if err != nil {
 		logger.Error("Discord calistirilabilir dosyasi bulunamadi", "dir", discordDir, "err", err)
 		launcher.ShowErrorWithLogOption("Loom - Discord Bulunamadı",
 			fmt.Sprintf("Discord (%s) bulunamadı. Lütfen Discord'un kurulu olduğundan emin olun.", discordDir), logPath)
 		return 1
 	}
-	logger.Info("Discord hedefi secildi", "path", target.Path, "updater", target.IsUpdater, "version", target.Version)
+	logger.Info("Discord hedefi secildi",
+		"client", target.ClientKind,
+		"path", target.Path,
+		"updater", target.IsUpdater,
+		"version", target.Version,
+	)
 
 	resolver := dns.NewResolver()
 	initialStrat := strategy.DefaultStrategies()[0]
@@ -289,20 +310,32 @@ func runLauncher(
 	}
 
 	pxy.EnableStartupErrorLog(60*time.Second, 20)
+	earlyExitCh := make(chan launcher.EarlyExitEvent, 1)
+	launchStartedAt := time.Now()
 	if _, err := launcher.LaunchDiscordWithExitHook(target, proxyAddr, func(pid int, exitCode int, waitErr error) {
 		logger.Info("Discord alt sureci sonlandi",
+			"client", target.ClientKind,
 			"pid", pid,
 			"exit_code", exitCode,
 			"target", target.Path,
 			"err", waitErr,
 		)
+		select {
+		case earlyExitCh <- launcher.EarlyExitEvent{
+			Target:   target,
+			ExitCode: exitCode,
+			Err:      waitErr,
+			Elapsed:  time.Since(launchStartedAt),
+		}:
+		default:
+		}
 	}); err != nil {
 		logger.Error("Discord baslatilamadi", "err", err)
 		launcher.ShowErrorWithLogOption("Loom - Discord Başlatılamadı",
 			fmt.Sprintf("Discord başlatılamadı:\n%v", err), logPath)
 		return 1
 	}
-	logger.Info("Discord baslatildi, surec agaci izleniyor")
+	logger.Info("Discord baslatildi, surec agaci izleniyor", "client", target.ClientKind)
 
 	go logPostLaunchWindowState(ctx, logger, discordDir, pxy)
 
@@ -311,7 +344,7 @@ func runLauncher(
 		go runBackgroundUpdateCheck(ctx, logger, &updateWG)
 	}
 
-	err = launcher.MonitorAndRecoverDiscord(ctx, discordDir, target, proxyAddr, launcher.RecoveryConfig{}, logger,
+	err = launcher.MonitorAndRecoverDiscordWithPref(ctx, discordDir, target, clientPref, proxyAddr, launcher.RecoveryConfig{}, logger, earlyExitCh,
 		func(reason string, oldTarget, newTarget launcher.LaunchTarget, attempt int) {
 			pxy.EnableStartupErrorLog(60*time.Second, 20)
 			go logPostLaunchWindowState(ctx, logger, discordDir, pxy)
@@ -392,7 +425,7 @@ func runCheck(ctx context.Context, logger *slog.Logger, logPath string) int {
 	return 0
 }
 
-func buildForwardArgs(debug, noRestart, noUpdate bool) []string {
+func buildForwardArgs(debug, noRestart, noUpdate bool, clientPref launcher.ClientPreference) []string {
 	var args []string
 	if debug {
 		args = append(args, "--debug")
@@ -402,6 +435,12 @@ func buildForwardArgs(debug, noRestart, noUpdate bool) []string {
 	}
 	if noUpdate {
 		args = append(args, "--no-update")
+	}
+	switch clientPref {
+	case launcher.ClientPreferPhoenix:
+		args = append(args, "--phoenix")
+	case launcher.ClientPreferClassic:
+		args = append(args, "--classic")
 	}
 	return args
 }
